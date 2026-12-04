@@ -31,6 +31,7 @@
 #include <SPI.h>
 #include <Wire.h>
 #include <pico/util/queue.h>
+#include <pico/sync.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <Adafruit_NeoPixel.h>
@@ -79,6 +80,10 @@ dev_info_t dev_info[CFG_TUH_DEVICE_MAX] = { 0 };
 Adafruit_SSD1306 display(OLED_WIDTH, OLED_HEIGHT, &Wire, RST_PIN);
 
 #include "GUI_Base.h"   // all on-device screens (drawn against `display`)
+#include "usb2shell.h"       // CVE-2026-98232 detection core (plain C)
+#include "usb2shell_probe.h" // TinyUSB MSC host probe
+#include "sniffer_mode.h"    // passive USB sniffer (SNIFFER boot mode)
+#include "usb_proxy.h"       // SNIFFER transparent USB proxy (MSC + HID boot)
 
 typedef struct {
   char text[64];
@@ -103,6 +108,14 @@ volatile bool g_massActive = false;  // mass device attached: detection screen i
 volatile bool g_hidMountReq = false; // HID attached (core1 -> core0 draws guiHidMount)
 char          g_hidMountName[16] = {0};
 volatile bool g_cdcMountReq = false; // CDC attached (core1 -> core0 draws guiCdcDevice)
+
+// usb2shell (CVE-2026-98232): the probe runs on core1 and only raises a flag;
+// core0 paints the alert screen (I2C is core0-only, same pattern as above).
+volatile bool    g_u2sAlertReq     = false;
+volatile uint8_t g_u2sAlertVerdict = 0;   // u2s_verdict_t of the last result
+// Hook for phase 4-5: the sniffer mode will clear this so the probe never runs
+// while the host port is used for sniffing/proxying.
+volatile bool    g_u2sProbeEnabled = true;
 
 // Define the dimension of RAM DISK. We have a "real" one (for which
 // a real array is created) and a "fake" one, presented to the OS
@@ -134,21 +147,21 @@ Adafruit_USBD_MSC usb_msc;
 // USBvalve globals
 //
 #define VERSION "Cerberus - 1.1.0"
-boolean readme = false;
-boolean autorun = false;
-boolean written = false;
-boolean deleted = false;
+volatile boolean readme = false;
+volatile boolean autorun = false;
+volatile boolean written = false;
+volatile boolean deleted = false;
 boolean written_reported = false;
 boolean deleted_reported = false;
-boolean hid_sent = false;
+volatile boolean hid_sent = false;
 boolean hid_reported = false;
-boolean usbkiller = false;
-boolean suspicious_device = false;
+volatile boolean usbkiller = false;
+volatile boolean suspicious_device = false;
 boolean suspicious_reported = false;
 char suspicious_name[16] = {0};
-bool descriptor_view_active = false;
+volatile bool descriptor_view_active = false;
 uint8_t descriptor_page = 0;
-uint hid_event_num = 0;
+volatile uint hid_event_num = 0;
 char current_gui_message[64] = "Cerberus Ready";
 
 //
@@ -159,8 +172,8 @@ char current_gui_message[64] = "Cerberus Ready";
 uint32_t hid_window_start = 0;
 uint16_t hid_window_count = 0;
 float hid_current_speed = 0;
-boolean hid_speed_alert = false;
-boolean hid_speed_reported = false;
+volatile boolean hid_speed_alert = false;
+volatile boolean hid_speed_reported = false;
 
 //
 // Serial Command Interface
@@ -182,6 +195,7 @@ boolean show_hid_debug = false;     // Default: HID debug off (shows raw modifie
 // Last Device Info (for forensics) - Stored in RAM, survives soft reset
 //
 typedef struct {
+  uint32_t magic;
   uint16_t vid;
   uint16_t pid;
   uint8_t device_class;
@@ -197,10 +211,21 @@ typedef struct {
 } last_device_info_t;
 
 last_device_info_t last_device __attribute__((section(".noinit")));  // Survives soft reset
+#define LAST_DEVICE_MAGIC 0x43454252u  // "CEBR"
+mutex_t last_device_mutex;  // serialises last_device across both cores
+volatile bool clock_ready = false;  // Core 0 finished the init Core 1 depends on
+
+// Boot mode chosen by the menu in setup(); Core 1 (setup1) waits for
+// boot_mode_ready before it either starts the Cerberus host stack or the
+// passive sniffer. Default is Cerberus so a reset never silently changes mode.
+volatile uint8_t boot_mode = BOOT_MODE_CERBERUS;
+volatile bool boot_mode_ready = false;
 
 void process_serial_command(const char* cmd);
 void print_status();
 void print_last_device();
+void print_usb2shell();
+void u2s_report_cb(uint8_t dev_addr, const u2s_result_t *r);
 void save_device_info(dev_info_t* dev, tusb_desc_device_t* desc);
 void update_hid_speed();
 
@@ -376,7 +401,7 @@ const char* check_suspicious_device(uint16_t vid, uint16_t pid);
 #define BLOCK_AUTORUN 102       // Block where Autorun.inf file is saved
 #define BLOCK_README 100        // Block where README.txt file is saved
 #define MAX_DUMP_BYTES 16       // Used by the dump of the debug facility: do not increase this too much
-#define BYTES_TO_HASH 512 * 2   // Number of bytes of the RAM disk used to check consistency
+#define BYTES_TO_HASH (512 * 2)   // Number of bytes of the RAM disk used to check consistency
 #define BYTES_TO_HASH_OFFSET 7  // Starting sector to check for consistency (FAT_DIRECTORY is 7)
 
 // Burned hash to check consistency
@@ -389,10 +414,95 @@ void detectUSBKiller() {
   }
 }
 
+// Boot mode menu (Core 0). Drawn before the host stack starts; Core 1 waits on
+// boot_mode_ready. '*' (BTN_ACCEPT / GP3) selects Sniffer, '#' (BTN_BAK / GP6)
+// selects Cerberus. Serial: '1'/'c' -> Cerberus, '2'/'s' -> Sniffer.
+static void draw_mode_menu(uint8_t seconds_left) {
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setTextWrap(false);
+
+  display.setFont(&Petme8x8);
+  display.setCursor(0, 11);  display.print("Cerberus");
+  display.setCursor(36, 31); display.print("Seleccionar");
+  display.setCursor(64, 41); display.print("Modo");
+
+  display.drawBitmap(7, 21, img_flashdrive, 21, 21, SSD1306_WHITE);
+  display.setCursor(37, 57); display.print("*");   // Sniffer
+  display.setCursor(80, 57); display.print("#");   // Cerberus
+
+  display.setFont(&Picopixel);
+  display.setCursor(48, 55); display.print("Sniffer");
+  display.setCursor(91, 55); display.print("Cerberus");
+
+  display.setCursor(3, 63);  display.printf("auto: Cerberus %us", (unsigned)seconds_left);
+
+  display.display();
+  display.setFont(NULL);
+}
+
+static uint8_t run_boot_menu() {
+  SerialTinyUSB.println("\r\n=== MODE SELECT (8 s) ===");
+  SerialTinyUSB.println("BTN OK (*) or '2'/'s' -> Sniffer (passive USB capture)");
+  SerialTinyUSB.println("BTN BAK (#) or '1'/'c' -> Cerberus (USB watchdog)");
+  SerialTinyUSB.println("No input -> Cerberus");
+
+  const uint32_t start = millis();
+  int last_secs = -1;
+  while (true) {
+    uint32_t elapsed = millis() - start;
+    if (elapsed >= BOOT_MENU_TIMEOUT_MS) {
+      return BOOT_MODE_CERBERUS;
+    }
+
+    int secs = (int)((BOOT_MENU_TIMEOUT_MS - elapsed + 999) / 1000);
+    if (secs != last_secs) {
+      last_secs = secs;
+      draw_mode_menu((uint8_t)secs);
+      SerialTinyUSB.printf("[menu] %u s (default: Cerberus)\r\n", (unsigned)secs);
+    }
+
+    if (digitalRead(BTN_ACCEPT) == LOW) return BOOT_MODE_SNIFFER;   // GP3 "Ok"
+    if (digitalRead(BTN_BAK)    == LOW) return BOOT_MODE_CERBERUS;  // GP6 "Bak"
+
+    while (SerialTinyUSB.available()) {
+      char c = SerialTinyUSB.read();
+      if (c == '1' || c == 'c' || c == 'C') return BOOT_MODE_CERBERUS;
+      if (c == '2' || c == 's' || c == 'S') return BOOT_MODE_SNIFFER;
+    }
+    delay(20);
+  }
+}
+
 // Core 0 setup: configures TinyUSB device mode, RAM disk emulation, I2C display, and status LED.
 void setup() {
+  // Core 1 waits for clock_ready before touching the USB stacks. Fix the
+  // system clock here, on Core 0, before any USB/Wire init (Core 1 used to do
+  // this concurrently with Core 0's init, which raced).
+  set_sys_clock_khz(240000, true);
+
+  mutex_init(&last_device_mutex);
+
+  // Validate the .noinit forensics blob: an arbitrary reset could leave
+  // garbage there, so only trust it when the magic matches.
+  if (last_device.magic != LAST_DEVICE_MAGIC) {
+    memset(&last_device, 0, sizeof(last_device));
+    last_device.magic = LAST_DEVICE_MAGIC;
+  }
+
   // Init queue used to pass text from host callbacks (core1) to OLED (core0)
   queue_init(&display_queue, sizeof(DisplayMsg), 16);
+
+  // SNIFFER mode proxy queues: Core 0 device callbacks <-> Core 1 host stack.
+  proxy_init_queues();
+
+  // usb2shell (CVE-2026-98232) report sink; every completed probe marks it.
+  // Install it before releasing core1, so the first mount cannot race it.
+  u2s_probe_set_report(u2s_report_cb);
+
+  // Core 1 uses the queue and the mutex, so it may start now.
+  clock_ready = true;
 
   TinyUSBDevice.setID(USB_VENDORID, USB_PRODUCTID);
   TinyUSBDevice.setProductDescriptor(USB_DESCRIPTOR);
@@ -413,8 +523,10 @@ void setup() {
 
   usb_msc.setReadWriteCallback(msc_read_callback, msc_write_callback, msc_flush_callback);
 
-  // Set Lun ready (RAM disk is always ready)
-  usb_msc.setUnitReady(true);
+  // Unit-ready is mode-dependent: the fake ramdisk must not be reachable before
+  // the boot mode is known, and in SNIFFER mode only the DUT may expose media.
+  usb_msc.setReadyCallback(msc_ready_callback);
+  usb_msc.setUnitReady(false);
 
   pinMode(BTN_UP, INPUT_PULLUP);
   pinMode(BTN_DOWN, INPUT_PULLUP);
@@ -456,11 +568,36 @@ void setup() {
     }
   }
 
+  // Boot mode selection: Core 1 (setup1) waits for boot_mode_ready and only
+  // starts the sniffer in SNIFFER mode, so Cerberus mode is unchanged.
+  boot_mode = run_boot_menu();
+  boot_mode_ready = true;
+
+  if (boot_mode == BOOT_MODE_SNIFFER) {
+    proxy_device_bringup();            // neutral MSC + boot HID (no ramdisk)
+    g_u2sProbeEnabled = false;         // single MSC pipe reserved for the proxy
+    Wire.setClock(400000);             // faster full-screen redraws for the stats page
+    // Last-resort rescue for hard hangs: fed every pass in sniff_loop_core0().
+    watchdog_enable(8000, false);      // SNIFFER mode only; Cerberus never arms it
+    SerialTinyUSB.println("[+] Mode: SNIFFER");
+    setNeoColor(0, 255, 255);          // Cyan
+    display.clearDisplay();            // first stats page drawn by loop()
+    display.display();
+  } else {
+    usb_msc.setUnitReady(true);        // fake ramdisk reachable now that the mode is known
+    SerialTinyUSB.println("[+] Mode: CERBERUS");
+    setNeoColor(0, 0, 255);            // Blue
+    showHome("Self-Test:ok");
+  }
 }
 
 // Core 1 setup: brings up TinyUSB host stack and PIO USB bridge for BADUSB monitoring.
 void setup1() {
-  set_sys_clock_khz(240000, true);
+  // Core 0 owns the clock change; do not touch PIO-USB until it is done.
+  while (!clock_ready) {
+    delay(1);
+  }
+
   pio_usb_configuration_t pio_cfg = PIO_USB_DEFAULT_CONFIG;
   pio_cfg.pin_dp = HOST_PIN_DP;
   USBHost.configure_pio_usb(1, &pio_cfg);
@@ -468,6 +605,18 @@ void setup1() {
   // Note: For rp2040 pico-pio-usb, calling USBHost.begin() on core1 will have most of the
   // host bit-banging processing works done in core1
   USBHost.begin(1);
+
+  // Wait for the boot menu, then bring the sniffer up only in SNIFFER mode.
+  // begin() reads clk_sys to compute the PIO divider, so it must stay after the
+  // clock change in setup() (clock_ready).
+  while (!boot_mode_ready) {
+    delay(1);
+  }
+  if (boot_mode == BOOT_MODE_SNIFFER) {
+    sniff_restarting = true;
+    sniff_start(USBSpeed::FULL_SPEED);
+    sniff_restarting = false;
+  }
 }
 
 // Main Core0 loop: managing display
@@ -484,18 +633,36 @@ void loop() {
   cdc_prev = cdc_now;
 
   // Process serial commands
+  static bool serial_overflow = false;
   while (SerialTinyUSB.available()) {
     char c = SerialTinyUSB.read();
     if (c == '\n' || c == '\r') {
-      if (serial_buffer_idx > 0) {
+      if (serial_overflow) {
+        // Never run a truncated command: drop the whole line and warn.
+        SerialTinyUSB.printf("[!] Command too long (max %d chars), discarded\r\n",
+                             SERIAL_BUFFER_SIZE - 1);
+      } else if (serial_buffer_idx > 0) {
         serial_buffer[serial_buffer_idx] = '\0';
         process_serial_command(serial_buffer);
-        serial_buffer_idx = 0;
       }
+      serial_buffer_idx = 0;
+      serial_overflow = false;
     } else if (serial_buffer_idx < SERIAL_BUFFER_SIZE - 1) {
       serial_buffer[serial_buffer_idx++] = c;
+    } else {
+      serial_overflow = true;
     }
   }
+
+  // SNIFFER mode: decode odd DMA buffers, print captured packets and refresh
+  // the stats screen. The Cerberus explorer/button flow below does not apply.
+  if (boot_mode == BOOT_MODE_SNIFFER) {
+    sniff_loop_core0();
+    return;
+  }
+
+  // Emit any MSC access recorded by the device-stack IRQ.
+  service_msc_log();
 
   // Drain any text queued from host callbacks (running on core1)
   DisplayMsg msg;
@@ -628,9 +795,11 @@ void loop() {
     hid_speed_reported = true;
     setNeoColor(255, 0, 255);
     // Update last device info
+    mutex_enter_blocking(&last_device_mutex);
     if (hid_current_speed > last_device.max_hid_speed) {
       last_device.max_hid_speed = hid_current_speed;
     }
+    mutex_exit(&last_device_mutex);
   }
 
   // HID / CDC attach notices: the callbacks run on core1 and only raise a flag;
@@ -646,6 +815,24 @@ void loop() {
     g_homeActive = false;
     guiCdcDevice("");
     setNeoColor(0, 255, 0);
+  }
+
+  // usb2shell (CVE-2026-98232) verdict: raised on core1 by the probe callback,
+  // painted here on core0. HOSTILE is the strong alert, CAPABLE/SUSPECT amber.
+  if (g_u2sAlertReq) {
+    g_u2sAlertReq = false;
+    g_homeActive = false;
+    uint8_t v = g_u2sAlertVerdict;
+    if (v == U2S_VERDICT_HOSTILE) {
+      guiGenericMsg("USB2SHELL!");
+      setNeoColor(255, 0, 0);
+    } else if (v == U2S_VERDICT_CAPABLE) {
+      guiGenericMsg("ATA+CDL dev");
+      setNeoColor(255, 128, 0);
+    } else if (v == U2S_VERDICT_SUSPECT) {
+      guiGenericMsg("CDL anomaly");
+      setNeoColor(255, 128, 0);
+    }
   }
 
   // Partition-wipe outcome (flags are set by core1 in wipe_write_complete_cb)
@@ -674,7 +861,7 @@ void loop() {
     if (press_duration > 2000) {              // Press duration > 2sec
       // Show the number of HID events detected so far
       guiHidEvents(hid_event_num);
-      SerialTinyUSB.printf("HID Evt# %d\r\n", hid_event_num);
+      SerialTinyUSB.printf("HID Evt# %u\r\n", (unsigned)hid_event_num);
     } else {
       guiResetting();
       SerialTinyUSB.println("RESETTING");
@@ -687,15 +874,96 @@ void loop() {
 // Main Core1 loop: managing USB Host
 void loop1() {
   USBHost.task();
-  service_wipe();  // Starts a wipe on the host core when core0 requested one
-  mscService();    // Serves file-explorer requests (list/read) issued by core0
+
+  // SNIFFER mode: run the capture engine and apply speed/reset requests from
+  // the Core 0 command handler. The Cerberus probe/explorer service below does
+  // not apply (no explorer in this mode; the MSC pipe is reserved for phase 5).
+  if (boot_mode == BOOT_MODE_SNIFFER) {
+    uint8_t req = sniff_req;
+    if (req != SNIFF_REQ_NONE) {
+      // Flag the restart first, then wait until Core 0 has left taskCore0()
+      // before re-arming the PIO/DMA rings it may be reading.
+      sniff_restarting = true;
+      __dmb();
+      const uint32_t wait0 = time_us_32();
+      while (sniff_core0_in_task && (uint32_t)(time_us_32() - wait0) < 50000) {
+        sleep_us(50);
+      }
+
+      if (req == SNIFF_REQ_RESET) {
+        sniffer.resetStats();
+        sniff_reset_rings();
+        sniff_sof_count = 0;
+        SerialTinyUSB.println("[sniffer] counters reset");
+      } else {
+        USBSpeed sp = (req == SNIFF_REQ_LS) ? USBSpeed::LOW_SPEED : USBSpeed::FULL_SPEED;
+        if (sp != sniffer_speed || !sniffer.isRunning()) {
+          sniff_start(sp);
+        } else {
+          SerialTinyUSB.println("[sniffer] speed unchanged");
+        }
+      }
+
+      sniff_req = SNIFF_REQ_NONE;
+      sniff_restarting = false;
+    }
+
+    // USB proxy: service one DUT SCSI transaction per pass (never blocks).
+    msc_proxy_task();
+    sniffer.task();
+    return;
+  }
+
+  /*
+   * usb2shell probe and the content explorer share the single MSC pipe.
+   * Never submit one on top of the other:
+   *   - while a wipe is being written, leave the probe queued;
+   *   - while a probe command is in flight, skip the explorer/wipe service.
+   * Both paths run on this core, so these flags are enough to serialise them.
+   */
+  if (!wipe_in_progress && !wipe.is_wiping) {
+    u2s_probe_task();
+  }
+  if (!u2s_probe_busy()) {
+    service_wipe();  // Starts a wipe on the host core when core0 requested one
+    mscService();    // Serves file-explorer requests (list/read) issued by core0
+  }
+}
+
+// MSC access log: the device callbacks run in the USB IRQ and must not print,
+// so they record the access here and loop() emits it afterwards.
+volatile bool     b_msc_log_pending = false;
+volatile bool     b_msc_log_write   = false;
+volatile uint32_t b_msc_log_lba     = 0;
+volatile uint32_t b_msc_log_size    = 0;
+
+void service_msc_log() {
+  if (!b_msc_log_pending) return;
+  bool     is_write = b_msc_log_write;
+  uint32_t lba      = b_msc_log_lba;
+  uint32_t size     = b_msc_log_size;
+  b_msc_log_pending = false;
+
+  if (is_write) SerialTinyUSB.print("Write LBA: ");
+  else          SerialTinyUSB.print("Read LBA: ");
+  SerialTinyUSB.print(lba);
+  SerialTinyUSB.print("   Size: ");
+  SerialTinyUSB.println(size);
+  if (show_hexdump && !is_write && lba < MSD_BACKING_BLOCKS) {
+    hexDump(msc_disk[lba], MAX_DUMP_BYTES);
+  }
+  SerialTinyUSB.flush();
 }
 
 // Callback invoked when received READ10 command.
 // Copy disk's data to buffer (up to bufsize) and
 // return number of copied bytes (must be multiple of block size).
-// This happens only for the "real" size of disk
 int32_t msc_read_callback(uint32_t lba, void* buffer, uint32_t bufsize) {
+
+  // SNIFFER mode: forward the read to the DUT instead of the ramdisk.
+  if (boot_mode == BOOT_MODE_SNIFFER) {
+    return proxy_read10(lba, buffer, bufsize);
+  }
 
   // Check for README.TXT
   if (lba == BLOCK_README) {
@@ -707,67 +975,75 @@ int32_t msc_read_callback(uint32_t lba, void* buffer, uint32_t bufsize) {
     autorun = true;
   }
 
-  // We are declaring a bigger size than what is actually allocated, so
-  // this is protecting our memory integrity
-  if (lba < DISK_BLOCK_NUM - 1) {
-    uint8_t const* addr = msc_disk[lba];
-    memcpy(buffer, addr, bufsize);
+  if (bufsize == 0 || bufsize > DISK_BLOCK_SIZE) {
+    return -1;
   }
 
+  // Backed sectors return the real bytes; the rest of the announced capacity
+  // reads as zeros; beyond it is an error.
+  if (lba < MSD_BACKING_BLOCKS) {
+    memcpy(buffer, msc_disk[lba], bufsize);
+  } else if (lba < FAKE_DISK_BLOCK_NUM) {
+    memset(buffer, 0, bufsize);
+  } else {
+    return -1;
+  }
+
+  // IRQ context: record the access, loop() prints it.
   if (verbose_mode) {
-    SerialTinyUSB.print("Read LBA: ");
-    SerialTinyUSB.print(lba);
-    SerialTinyUSB.print("   Size: ");
-    SerialTinyUSB.println(bufsize);
-    if (show_hexdump && lba < DISK_BLOCK_NUM - 1) {
-      hexDump(msc_disk[lba], MAX_DUMP_BYTES);
-    }
-    SerialTinyUSB.flush();
+    b_msc_log_write = false;
+    b_msc_log_lba = lba;
+    b_msc_log_size = bufsize;
+    b_msc_log_pending = true;
   }
 
-  return bufsize;
+  return (int32_t)bufsize;
 }
 
 // Callback invoked when received WRITE10 command.
 // Process data in buffer to disk's storage and
 // return number of written bytes (must be multiple of block size).
-// This happens only for the "real" size of disk
 int32_t msc_write_callback(uint32_t lba, uint8_t* buffer, uint32_t bufsize) {
+
+  // SNIFFER mode: forward the write to the DUT instead of the ramdisk.
+  if (boot_mode == BOOT_MODE_SNIFFER) {
+    return proxy_write10(lba, buffer, bufsize);
+  }
+
+  if (bufsize == 0 || bufsize > DISK_BLOCK_SIZE || lba >= FAKE_DISK_BLOCK_NUM) {
+    return -1;
+  }
 
   // Check for file deletion at Block 7
   // The first char of filename is replaced with 0xE5, we are going
   // to check for it
-  if (lba == 7) {
+  if (lba == 7 && bufsize > 160) {
     if (buffer[32] == 0xE5 || buffer[64] == 0xE5 || buffer[160] == 0xE5) {
       deleted = true;
     }
   }
 
   // This check for writing of space. The LBA > 10 is set to avoid some
-  // false positives, in particular on Windows Systems
+  // false positives, in particular on Windows Systems.
   if (lba > 10) {
     written = true;
   }
 
-  // We are declaring a bigger size than what is actually allocated, so
-  // this is protecting our memory integrity
-  if (lba < DISK_BLOCK_NUM - 1) {
-    uint8_t* addr = msc_disk[lba];
-    memcpy(addr, buffer, bufsize);
+  // Only the backed sectors are stored; writes inside the announced capacity
+  // but beyond the backing store are accepted and discarded.
+  if (lba < MSD_BACKING_BLOCKS) {
+    memcpy(msc_disk[lba], buffer, bufsize);
   }
 
+  // IRQ context: record the access, loop() prints it.
   if (verbose_mode) {
-    SerialTinyUSB.print("Write LBA: ");
-    SerialTinyUSB.print(lba);
-    SerialTinyUSB.print("   Size: ");
-    SerialTinyUSB.println(bufsize);
-    if (show_hexdump && lba < DISK_BLOCK_NUM - 1) {
-      hexDump(msc_disk[lba], MAX_DUMP_BYTES);
-    }
-    SerialTinyUSB.flush();
+    b_msc_log_write = true;
+    b_msc_log_lba = lba;
+    b_msc_log_size = bufsize;
+    b_msc_log_pending = true;
   }
 
-  return bufsize;
+  return (int32_t)bufsize;
 }
 
 // Callback invoked when WRITE10 command is completed (status received and accepted by host).
@@ -875,6 +1151,21 @@ dev_info_t* get_first_mounted_device() {
   return NULL;
 }
 
+// Helpers for sniffer_mode.cpp (a separate translation unit): expose the first
+// mounted host device's IDs and the shared 21x21 cable glyph without copying
+// the artwork or the device table into that TU.
+bool cerberus_first_device_ids(uint16_t* vid, uint16_t* pid) {
+  dev_info_t* dev = get_first_mounted_device();
+  if (dev == NULL) return false;
+  *vid = dev->desc_device.idVendor;
+  *pid = dev->desc_device.idProduct;
+  return true;
+}
+
+const unsigned char* cerberus_usbcable_bitmap() {
+  return img_usbcable;
+}
+
 // Prints the currently selected descriptor page to both OLED and serial consoles.
 void show_descriptor_page() {
   dev_info_t* dev = get_first_mounted_device();
@@ -896,30 +1187,30 @@ void show_descriptor_page() {
 
   if (page == 0) {
     title = "Desc [1/3]";
-    snprintf(f0, sizeof(f0), "VID:%04X", desc->idVendor);
-    snprintf(f1, sizeof(f1), "PID:%04X", desc->idProduct);
-    snprintf(f2, sizeof(f2), "USB:%04X", desc->bcdUSB);
-    snprintf(f3, sizeof(f3), "Dev:%04X", desc->bcdDevice);
-    snprintf(f4, sizeof(f4), "Cls:%u", desc->bDeviceClass);
-    snprintf(f5, sizeof(f5), "Sub:%u", desc->bDeviceSubClass);
-    snprintf(f6, sizeof(f6), "Pro:%u", desc->bDeviceProtocol);
+    snprintf(f0, sizeof(f0), "VID:%04X", (unsigned)desc->idVendor);
+    snprintf(f1, sizeof(f1), "PID:%04X", (unsigned)desc->idProduct);
+    snprintf(f2, sizeof(f2), "USB:%04X", (unsigned)desc->bcdUSB);
+    snprintf(f3, sizeof(f3), "Dev:%04X", (unsigned)desc->bcdDevice);
+    snprintf(f4, sizeof(f4), "Cls:%u", (unsigned)desc->bDeviceClass);
+    snprintf(f5, sizeof(f5), "Sub:%u", (unsigned)desc->bDeviceSubClass);
+    snprintf(f6, sizeof(f6), "Pro:%u", (unsigned)desc->bDeviceProtocol);
     fields[0]=f0; fields[1]=f1; fields[2]=f2; fields[3]=f3; fields[4]=f4; fields[5]=f5; fields[6]=f6; n=7;
     SerialTinyUSB.println("\r\n[Desc 1/3]");
-    SerialTinyUSB.printf("VID:%04X PID:%04X\r\n", desc->idVendor, desc->idProduct);
-    SerialTinyUSB.printf("USB:%04X Dev:%04X\r\n", desc->bcdUSB, desc->bcdDevice);
-    SerialTinyUSB.printf("Cls:%u Sub:%u Proto:%u\r\n", desc->bDeviceClass, desc->bDeviceSubClass, desc->bDeviceProtocol);
+    SerialTinyUSB.printf("VID:%04X PID:%04X\r\n", (unsigned)desc->idVendor, (unsigned)desc->idProduct);
+    SerialTinyUSB.printf("USB:%04X Dev:%04X\r\n", (unsigned)desc->bcdUSB, (unsigned)desc->bcdDevice);
+    SerialTinyUSB.printf("Cls:%u Sub:%u Proto:%u\r\n", (unsigned)desc->bDeviceClass, (unsigned)desc->bDeviceSubClass, (unsigned)desc->bDeviceProtocol);
   } else if (page == 1) {
     title = "Desc [2/3]";
-    snprintf(f0, sizeof(f0), "Pkt0:%u", desc->bMaxPacketSize0);
-    snprintf(f1, sizeof(f1), "Cfg:%u", desc->bNumConfigurations);
-    snprintf(f2, sizeof(f2), "ManID:%u", desc->iManufacturer);
-    snprintf(f3, sizeof(f3), "PrdID:%u", desc->iProduct);
-    snprintf(f4, sizeof(f4), "SerID:%u", desc->iSerialNumber);
+    snprintf(f0, sizeof(f0), "Pkt0:%u", (unsigned)desc->bMaxPacketSize0);
+    snprintf(f1, sizeof(f1), "Cfg:%u", (unsigned)desc->bNumConfigurations);
+    snprintf(f2, sizeof(f2), "ManID:%u", (unsigned)desc->iManufacturer);
+    snprintf(f3, sizeof(f3), "PrdID:%u", (unsigned)desc->iProduct);
+    snprintf(f4, sizeof(f4), "SerID:%u", (unsigned)desc->iSerialNumber);
     fields[0]=f0; fields[1]=f1; fields[2]=f2; fields[3]=f3; fields[4]=f4; n=5;
     SerialTinyUSB.println("\r\n[Desc 2/3]");
-    SerialTinyUSB.printf("Pkt0:%u Config:%u\r\n", desc->bMaxPacketSize0, desc->bNumConfigurations);
-    SerialTinyUSB.printf("Manu ID:%u Prod ID:%u\r\n", desc->iManufacturer, desc->iProduct);
-    SerialTinyUSB.printf("Serial ID:%u\r\n", desc->iSerialNumber);
+    SerialTinyUSB.printf("Pkt0:%u Config:%u\r\n", (unsigned)desc->bMaxPacketSize0, (unsigned)desc->bNumConfigurations);
+    SerialTinyUSB.printf("Manu ID:%u Prod ID:%u\r\n", (unsigned)desc->iManufacturer, (unsigned)desc->iProduct);
+    SerialTinyUSB.printf("Serial ID:%u\r\n", (unsigned)desc->iSerialNumber);
   } else {
     title = "Desc [3/3]";
     // Long strings: use the left-column slots (0,2,4) full-width; leave 1,3 empty.
@@ -1017,6 +1308,7 @@ void tuh_mount_cb(uint8_t daddr)
 {
   SerialTinyUSB.printf("Device attached, address = %d\r\n", daddr);
 
+  if (daddr < 1 || daddr > CFG_TUH_DEVICE_MAX) return;
   dev_info_t *dev = &dev_info[daddr - 1];
   dev->mounted = true;
 
@@ -1033,6 +1325,7 @@ void tuh_umount_cb(uint8_t daddr)
 {
   SerialTinyUSB.printf("Device removed, address = %d\r\n", daddr);
 
+  if (daddr < 1 || daddr > CFG_TUH_DEVICE_MAX) return;
   dev_info_t *dev = &dev_info[daddr - 1];
   dev->mounted = false;
 
@@ -1049,10 +1342,9 @@ static void print_device_descriptor(tuh_xfer_t *xfer)
   }
 
   uint8_t const daddr = xfer->daddr;
+  if (daddr < 1 || daddr > CFG_TUH_DEVICE_MAX) return;
   dev_info_t *dev = &dev_info[daddr - 1];
   tusb_desc_device_t *desc = &dev->desc_device;
-
-  save_device_info(dev, desc);
 
   const char* suspicious_match = check_suspicious_device(desc->idVendor, desc->idProduct);
   if (suspicious_match != NULL) {
@@ -1061,29 +1353,26 @@ static void print_device_descriptor(tuh_xfer_t *xfer)
     strncpy(suspicious_name, suspicious_match, sizeof(suspicious_name) - 1);
     suspicious_name[sizeof(suspicious_name) - 1] = '\0';
     SerialTinyUSB.printf("\r\n[!!!] SUSPICIOUS DEVICE: %s\r\n", suspicious_match);
-
-    last_device.was_suspicious = true;
-    strncpy(last_device.suspicious_reason, suspicious_match, sizeof(last_device.suspicious_reason) - 1);
   }
 
   // Show a short summary on the OLED/serial right away
   char summary[48];
   SerialTinyUSB.printf("\r\nDevice %u: ID %04x:%04x\r\n",
-                       daddr, desc->idVendor, desc->idProduct);
+                       (unsigned)daddr, (unsigned)desc->idVendor, (unsigned)desc->idProduct);
 
   SerialTinyUSB.printf("Device Descriptor:\r\n");
-  SerialTinyUSB.printf("  bLength             %u\r\n"     , desc->bLength);
-  SerialTinyUSB.printf("  bDescriptorType     %u\r\n"     , desc->bDescriptorType);
-  SerialTinyUSB.printf("  bcdUSB              %04x\r\n"   , desc->bcdUSB);
-  SerialTinyUSB.printf("  bDeviceClass        %u\r\n"     , desc->bDeviceClass);
-  SerialTinyUSB.printf("  bDeviceSubClass     %u\r\n"     , desc->bDeviceSubClass);
-  SerialTinyUSB.printf("  bDeviceProtocol     %u\r\n"     , desc->bDeviceProtocol);
-  SerialTinyUSB.printf("  bMaxPacketSize0     %u\r\n"     , desc->bMaxPacketSize0);
-  SerialTinyUSB.printf("  idVendor            0x%04x\r\n" , desc->idVendor);
-  SerialTinyUSB.printf("  idProduct           0x%04x\r\n" , desc->idProduct);
-  SerialTinyUSB.printf("  bcdDevice           %04x\r\n"   , desc->bcdDevice);
+  SerialTinyUSB.printf("  bLength             %u\r\n"     , (unsigned)desc->bLength);
+  SerialTinyUSB.printf("  bDescriptorType     %u\r\n"     , (unsigned)desc->bDescriptorType);
+  SerialTinyUSB.printf("  bcdUSB              %04x\r\n"   , (unsigned)desc->bcdUSB);
+  SerialTinyUSB.printf("  bDeviceClass        %u\r\n"     , (unsigned)desc->bDeviceClass);
+  SerialTinyUSB.printf("  bDeviceSubClass     %u\r\n"     , (unsigned)desc->bDeviceSubClass);
+  SerialTinyUSB.printf("  bDeviceProtocol     %u\r\n"     , (unsigned)desc->bDeviceProtocol);
+  SerialTinyUSB.printf("  bMaxPacketSize0     %u\r\n"     , (unsigned)desc->bMaxPacketSize0);
+  SerialTinyUSB.printf("  idVendor            0x%04x\r\n" , (unsigned)desc->idVendor);
+  SerialTinyUSB.printf("  idProduct           0x%04x\r\n" , (unsigned)desc->idProduct);
+  SerialTinyUSB.printf("  bcdDevice           %04x\r\n"   , (unsigned)desc->bcdDevice);
   // -------- Manufacturer String --------
-  SerialTinyUSB.printf("  iManufacturer       %u", desc->iManufacturer);
+  SerialTinyUSB.printf("  iManufacturer       %u", (unsigned)desc->iManufacturer);
   if (desc->iManufacturer &&
       XFER_RESULT_SUCCESS ==
         tuh_descriptor_get_manufacturer_string_sync(daddr,
@@ -1097,7 +1386,7 @@ static void print_device_descriptor(tuh_xfer_t *xfer)
   SerialTinyUSB.printf("\r\n");
 
   // -------- Product String --------
-  SerialTinyUSB.printf("  iProduct            %u", desc->iProduct);
+  SerialTinyUSB.printf("  iProduct            %u", (unsigned)desc->iProduct);
   if (desc->iProduct &&
       XFER_RESULT_SUCCESS ==
         tuh_descriptor_get_product_string_sync(daddr,
@@ -1110,7 +1399,7 @@ static void print_device_descriptor(tuh_xfer_t *xfer)
   }
   SerialTinyUSB.printf("\r\n");
   // -------- Serial Number String --------
-  SerialTinyUSB.printf("  iSerialNumber       %u", desc->iSerialNumber);
+  SerialTinyUSB.printf("  iSerialNumber       %u", (unsigned)desc->iSerialNumber);
   if (desc->iSerialNumber &&
       XFER_RESULT_SUCCESS ==
         tuh_descriptor_get_serial_string_sync(daddr,
@@ -1122,59 +1411,65 @@ static void print_device_descriptor(tuh_xfer_t *xfer)
     SerialTinyUSB.printf(" --- %s", (char *) dev->serial);
   }
   SerialTinyUSB.printf("\r\n");
-  SerialTinyUSB.printf("  bNumConfigurations  %u\r\n", desc->bNumConfigurations);
+  SerialTinyUSB.printf("  bNumConfigurations  %u\r\n", (unsigned)desc->bNumConfigurations);
   SerialTinyUSB.printf("======================================\r\n");
+
+  // Forensics snapshot: taken after the string conversions so LAST shows the
+  // strings of this device, not stale/empty ones.
+  save_device_info(dev, desc);
+  if (suspicious_match != NULL) {
+    mutex_enter_blocking(&last_device_mutex);
+    last_device.was_suspicious = true;
+    strncpy(last_device.suspicious_reason, suspicious_match,
+            sizeof(last_device.suspicious_reason) - 1);
+    last_device.suspicious_reason[sizeof(last_device.suspicious_reason) - 1] = '\0';
+    mutex_exit(&last_device_mutex);
+  }
 }
 
 //--------------------------------------------------------------------+
 // String Descriptor Helper
 //--------------------------------------------------------------------+
 
-static void _convert_utf16le_to_utf8(const uint16_t *utf16, size_t utf16_len, uint8_t *utf8, size_t utf8_len) {
-  // TODO: Check for runover.
-  (void) utf8_len;
-  // Get the UTF-16 length out of the data itself.
-
-  for (size_t i = 0; i < utf16_len; i++) {
-    uint16_t chr = utf16[i];
-    if (chr < 0x80) {
-      *utf8++ = chr & 0xff;
-    } else if (chr < 0x800) {
-      *utf8++ = (uint8_t) (0xC0 | (chr >> 6 & 0x1F));
-      *utf8++ = (uint8_t) (0x80 | (chr >> 0 & 0x3F));
-    } else {
-      // TODO: Verify surrogate.
-      *utf8++ = (uint8_t) (0xE0 | (chr >> 12 & 0x0F));
-      *utf8++ = (uint8_t) (0x80 | (chr >> 6 & 0x3F));
-      *utf8++ = (uint8_t) (0x80 | (chr >> 0 & 0x3F));
-    }
-    // TODO: Handle UTF-16 code points that take two entries.
-  }
-}
-
-// Count how many bytes a utf-16-le encoded string will take in utf-8.
-static int _count_utf8_bytes(const uint16_t *buf, size_t len) {
-  size_t total_bytes = 0;
-  for (size_t i = 0; i < len; i++) {
-    uint16_t chr = buf[i];
-    if (chr < 0x80) {
-      total_bytes += 1;
-    } else if (chr < 0x800) {
-      total_bytes += 2;
-    } else {
-      total_bytes += 3;
-    }
-    // TODO: Handle UTF-16 code points that take two entries.
-  }
-  return total_bytes;
-}
-
+// Convert a USB UTF-16LE string descriptor in place to NUL-terminated UTF-8.
+// `buf_len` is the size in bytes of the array backing the descriptor. The
+// descriptor's bLength is validated and the output is capped to buf_len-1
+// bytes (plus terminator) so a malicious descriptor cannot overflow the
+// caller's buffer. Conversion happens through a temporary because the UTF-8
+// output overlaps the UTF-16 input.
 void utf16_to_utf8(uint16_t *temp_buf, size_t buf_len) {
-  size_t utf16_len = ((temp_buf[0] & 0xff) - 2) / sizeof(uint16_t);
-  size_t utf8_len = _count_utf8_bytes(temp_buf + 1, utf16_len);
+  if (buf_len < 2) return;
+  uint8_t *out = (uint8_t *) temp_buf;
 
-  _convert_utf16le_to_utf8(temp_buf + 1, utf16_len, (uint8_t *) temp_buf, buf_len);
-  ((uint8_t *) temp_buf)[utf8_len] = '\0';
+  const size_t bLength = temp_buf[0] & 0xff;
+  if (bLength < 2 || bLength > buf_len) {
+    out[0] = '\0';
+    return;
+  }
+
+  size_t utf16_len = (bLength - 2) / sizeof(uint16_t);
+  uint8_t tmp[3 * 64];  // largest caller buffer is 96 bytes -> 47 chars
+  const size_t max_chars = sizeof(tmp) / 3;
+  if (utf16_len > max_chars) utf16_len = max_chars;
+
+  size_t n = 0;
+  for (size_t i = 0; i < utf16_len; i++) {
+    uint16_t chr = temp_buf[1 + i];
+    if (chr < 0x80) {
+      tmp[n++] = (uint8_t) chr;
+    } else if (chr < 0x800) {
+      tmp[n++] = (uint8_t) (0xC0 | ((chr >> 6) & 0x1F));
+      tmp[n++] = (uint8_t) (0x80 | (chr & 0x3F));
+    } else {
+      tmp[n++] = (uint8_t) (0xE0 | ((chr >> 12) & 0x0F));
+      tmp[n++] = (uint8_t) (0x80 | ((chr >> 6) & 0x3F));
+      tmp[n++] = (uint8_t) (0x80 | (chr & 0x3F));
+    }
+  }
+
+  if (n > buf_len - 1) n = buf_len - 1;
+  memcpy(out, tmp, n);
+  out[n] = '\0';
 }
 
 //
@@ -1182,6 +1477,22 @@ void utf16_to_utf8(uint16_t *temp_buf, size_t buf_len) {
 //
 
 static uint8_t const keycode2ascii[128][2] = { HID_KEYCODE_TO_ASCII };
+
+// Per-HID-session state, reset on unmount so a new device never inherits it.
+static bool kbd_printed = false;
+static bool mouse_printed = false;
+static hid_keyboard_report_t prev_kbd_report = { 0, 0, { 0 } };
+static uint8_t ctrl_seq_count = 0;
+static bool ctrl_is_spurious = false;
+static hid_mouse_report_t prev_mouse_report = { 0 };
+
+// True if a HID report descriptor uses Report ID items (0x85).
+static bool hid_desc_has_report_id(uint8_t const* d, uint16_t len) {
+  for (uint16_t i = 0; i + 1 < len; i++) {
+    if (d[i] == 0x85) return true;
+  }
+  return false;
+}
 
 // Invoked when device with hid interface is mounted
 void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_report, uint16_t desc_len) {
@@ -1191,16 +1502,26 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
 
   uint8_t const itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
+  // SNIFFER mode: remember whether reports carry a report ID, then forward
+  // boot reports to the PC. No console output here (Core 0 owns the port).
+  if (boot_mode == BOOT_MODE_SNIFFER) {
+    if (instance < CFG_TUH_HID && desc_report != NULL) {
+      hid_rep_id[instance] = hid_desc_has_report_id(desc_report, desc_len) ? 1 : 0;
+    }
+    tuh_hid_receive_report(dev_addr, instance);
+    return;
+  }
+
   tuh_vid_pid_get(dev_addr, &vid, &pid);
 
   // Defer the OLED draw to core0 (I2C is core0-only): flag it and stash the name.
-  strncpy(g_hidMountName, protocol_str[itf_protocol], sizeof(g_hidMountName) - 1);
+  strncpy(g_hidMountName, protocol_str[(itf_protocol < 3) ? itf_protocol : 0], sizeof(g_hidMountName) - 1);
   g_hidMountName[sizeof(g_hidMountName) - 1] = '\0';
   g_hidMountReq = true;
 
   SerialTinyUSB.printf("HID device address = %d, instance = %d mounted\r\n", dev_addr, instance);
-  SerialTinyUSB.printf("VID = %04x, PID = %04x\r\n", vid, pid);
-  SerialTinyUSB.printf("HID Interface Protocol = %s\r\n", protocol_str[itf_protocol]);
+  SerialTinyUSB.printf("VID = %04x, PID = %04x\r\n", (unsigned)vid, (unsigned)pid);
+  SerialTinyUSB.printf("HID Interface Protocol = %s\r\n", protocol_str[(itf_protocol < 3) ? itf_protocol : 0]);
 
   if (!tuh_hid_receive_report(dev_addr, instance)) {
     SerialTinyUSB.printf("Error: cannot request to receive report\r\n");
@@ -1209,18 +1530,33 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
 
 // Invoked when device with hid interface is un-mounted
 void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
-  SerialTinyUSB.printf("HID device address = %d, instance = %d unmounted\r\n", dev_addr, instance);
+  if (boot_mode != BOOT_MODE_SNIFFER) {
+    SerialTinyUSB.printf("HID device address = %d, instance = %d unmounted\r\n", dev_addr, instance);
+  }
 
   hid_sent = false;
   hid_reported = false;
   hid_event_num = 0;
+
+  // Per-device report state must not leak into the next device.
+  kbd_printed = false;
+  mouse_printed = false;
+  memset(&prev_kbd_report, 0, sizeof(prev_kbd_report));
+  memset(&prev_mouse_report, 0, sizeof(prev_mouse_report));
+  ctrl_seq_count = 0;
+  ctrl_is_spurious = false;
 }
 
 // Invoked when received report from device
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* report, uint16_t len) {
 
-  static bool kbd_printed = false;
-  static bool mouse_printed = false;
+  // SNIFFER mode: forward the report to the PC-side HID interfaces (Core 0
+  // sends it) and skip the keystroke dump, which would race Core 0's output.
+  if (boot_mode == BOOT_MODE_SNIFFER) {
+    proxy_hid_submit(dev_addr, instance, report, len);
+    tuh_hid_receive_report(dev_addr, instance);
+    return;
+  }
 
   // Used in main loop to write output to OLED
   hid_sent = true;
@@ -1239,7 +1575,7 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
       break;
 
     case HID_ITF_PROTOCOL_MOUSE:
-      if (kbd_printed == false) {
+      if (mouse_printed == false) {
         SerialTinyUSB.println("HID receive mouse report");
         mouse_printed = true;
         kbd_printed = false;
@@ -1269,9 +1605,6 @@ static inline bool find_key_in_report(hid_keyboard_report_t const* report, uint8
 }
 
 static void process_kbd_report(hid_keyboard_report_t const* report) {
-  // Previous report to check key released
-  static hid_keyboard_report_t prev_report = { 0, 0, { 0 } };
-
   // -----------------------------------------------------------------------
   // Spurious-CTRL detection
   //
@@ -1286,8 +1619,6 @@ static void process_kbd_report(hid_keyboard_report_t const* report) {
   // they don't artificially reset the counter between rapid keystrokes.
   // -----------------------------------------------------------------------
   #define CTRL_SPURIOUS_THRESHOLD 3
-  static uint8_t  ctrl_seq_count   = 0;
-  static bool     ctrl_is_spurious = false;
 
   bool report_has_ctrl = (report->modifier &
       (KEYBOARD_MODIFIER_LEFTCTRL | KEYBOARD_MODIFIER_RIGHTCTRL)) != 0;
@@ -1324,7 +1655,7 @@ static void process_kbd_report(hid_keyboard_report_t const* report) {
 
   for (uint8_t i = 0; i < 6; i++) {
     if (report->keycode[i]) {
-      if (find_key_in_report(&prev_report, report->keycode[i])) {
+      if (find_key_in_report(&prev_kbd_report, report->keycode[i])) {
         // Exist in previous report means the current key is holding
       } else {
         // Not existed in previous report means the current key is pressed
@@ -1335,11 +1666,14 @@ static void process_kbd_report(hid_keyboard_report_t const* report) {
         }
 
         update_hid_speed();
+        mutex_enter_blocking(&last_device_mutex);
         last_device.hid_events++;
+        mutex_exit(&last_device_mutex);
 
         // Check for modifiers - use explicit masks to avoid false positives
         bool const is_shift = (report->modifier & (KEYBOARD_MODIFIER_LEFTSHIFT | KEYBOARD_MODIFIER_RIGHTSHIFT)) != 0;
-        uint8_t ch = keycode2ascii[keycode][is_shift ? 1 : 0];
+        // keycode is 0..255 but the table only covers 0..127.
+        uint8_t ch = (keycode < 128) ? keycode2ascii[keycode][is_shift ? 1 : 0] : 0;
 
         uint8_t mod = report->modifier;
 
@@ -1405,7 +1739,7 @@ static void process_kbd_report(hid_keyboard_report_t const* report) {
     }
   }
 
-  prev_report = *report;
+  prev_kbd_report = *report;
 }
 
 // Returns the display marker for a special key, or NULL if it is not a special key.
@@ -1491,9 +1825,7 @@ static const char* get_special_key_marker(uint8_t code) {
 }
 
 static void process_mouse_report(hid_mouse_report_t const* report) {
-  static hid_mouse_report_t prev_report = { 0 };
-
-  uint8_t button_changed_mask = report->buttons ^ prev_report.buttons;
+  uint8_t button_changed_mask = report->buttons ^ prev_mouse_report.buttons;
   if (button_changed_mask & report->buttons) {
     SerialTinyUSB.printf("MOUSE: %c%c%c ",
                          report->buttons & MOUSE_BUTTON_LEFT ? 'L' : '-',
@@ -1522,6 +1854,13 @@ void setNeoColor(uint8_t r, uint8_t g, uint8_t b) {
 
 // Invoked when a device with MassStorage interface is mounted
 void tuh_msc_mount_cb(uint8_t dev_addr) {
+  // SNIFFER mode: no explorer and no usb2shell probe -- the single MSC host
+  // pipe is reserved for the proxy, which registers the DUT.
+  if (boot_mode == BOOT_MODE_SNIFFER) {
+    proxy_msc_mount(dev_addr);
+    return;
+  }
+
   // Flag the mass-storage DETECTION state. Do NOT draw here: this runs on core1,
   // and the OLED (I2C) is driven by core0 -- a cross-core draw races on the Wire
   // bus. core0 sees g_massActive change in loop() and paints the screen.
@@ -1547,10 +1886,23 @@ void tuh_msc_mount_cb(uint8_t dev_addr) {
   // the drive is trusted on the real PC. Safe to do the blocking sync reads
   // here: this callback already runs on core1 inside USBHost.task().
   explorer_mount(dev_addr);
+
+  // CVE-2026-98232 probe. Started after the explorer's synchronous initial
+  // scan; loop1() serialises both users of the MSC pipe from here on.
+  // g_u2sProbeEnabled is the phase 4-5 hook for the sniffer mode.
+  if (g_u2sProbeEnabled) {
+    u2s_probe_start(dev_addr, 0);
+  }
 }
 
 // Invoked when a device with MassStorage interface is unmounted
 void tuh_msc_umount_cb(uint8_t dev_addr) {
+  // SNIFFER mode: the explorer/probe were never mounted (see mount_cb).
+  if (boot_mode == BOOT_MODE_SNIFFER) {
+    proxy_msc_umount(dev_addr);
+    return;
+  }
+
   SerialTinyUSB.printf("Mass Device unmounted, address = %d\r\n", dev_addr);
   if (dev_addr == msc_dev_addr) {
     msc_mounted      = false;
@@ -1559,6 +1911,7 @@ void tuh_msc_umount_cb(uint8_t dev_addr) {
     wipe_requested   = false;
   }
   explorer_umount(dev_addr);
+  u2s_probe_abort(dev_addr);            // drop any queued/in-flight probe
   g_massActive = false;                 // device gone; core0 repaints home (see loop)
 }
 
@@ -1600,7 +1953,7 @@ void service_wipe() {
   wipe_error       = false;
 
   SerialTinyUSB.printf("[WIPE] Starting on addr %u (%lu blocks)\r\n",
-                       wipe.dev_addr, (unsigned long)wipe.block_count);
+                       (unsigned)wipe.dev_addr, (unsigned long)wipe.block_count);
   start_wipe_process(wipe.dev_addr);
 }
 
@@ -1678,6 +2031,9 @@ bool wipe_write_complete_cb(uint8_t dev_addr, tuh_msc_complete_data_t const* cb_
 
 // Invoked when a device with CDC (Communication Device Class) interface is mounted
 void tuh_cdc_mount_cb(uint8_t idx) {
+  // SNIFFER mode: the stats screen is owned by the sniffer; no GUI flags.
+  if (boot_mode == BOOT_MODE_SNIFFER) return;
+
   // Defer the OLED draw to core0 (I2C is core0-only): just flag it here.
   g_cdcMountReq = true;
   SerialTinyUSB.printf("CDC Device attached, idx = %d\r\n", idx);
@@ -1685,6 +2041,7 @@ void tuh_cdc_mount_cb(uint8_t idx) {
 
 // Invoked when a device with CDC (Communication Device Class) interface is unmounted
 void tuh_cdc_umount_cb(uint8_t idx) {
+  if (boot_mode == BOOT_MODE_SNIFFER) return;
   SerialTinyUSB.printf("CDC Device unmounted, idx = %d\r\n", idx);
 }
 
@@ -1694,6 +2051,7 @@ void tuh_cdc_umount_cb(uint8_t idx) {
 //
 void process_serial_command(const char* cmd) {
   char upper[SERIAL_BUFFER_SIZE];
+  upper[0] = '\0';
   for (int i = 0; cmd[i] && i < SERIAL_BUFFER_SIZE - 1; i++) {
     upper[i] = toupper(cmd[i]);
     upper[i + 1] = '\0';
@@ -1715,6 +2073,61 @@ void process_serial_command(const char* cmd) {
     keyword[k] = '\0';
     arg += k;
     while (*arg == ' ') arg++;   // arg now points at the (possibly empty) argument
+  }
+
+  // SNIFFER mode has its own command set. begin()/end()/resetStats() live on
+  // Core 1, so speed and reset requests are queued in sniff_req. All console
+  // output is non-blocking: Core 0 must keep servicing the device stack.
+  if (boot_mode == BOOT_MODE_SNIFFER) {
+    if (strcmp(upper, "HELP") == 0 || strcmp(upper, "?") == 0) {
+      serial_println_nb("=== SNIFFER COMMANDS ===");
+      serial_println_nb("HELP   - Show this help");
+      serial_println_nb("F      - Capture Full-Speed (12 Mbps)");
+      serial_println_nb("L      - Capture Low-Speed (1.5 Mbps)");
+      serial_println_nb("R      - Reset counters");
+      serial_println_nb("S      - Show statistics");
+      serial_println_nb("SOF    - Toggle SOF packet output");
+      serial_println_nb("RAW    - One-shot sampling-chain diagnostic");
+      serial_println_nb("REBOOT - Reboot device");
+      serial_println_nb("========================");
+    }
+    else if (strcmp(upper, "F") == 0) {
+      sniff_req = SNIFF_REQ_FS;
+      serial_println_nb("[+] Switching to Full-Speed...");
+    }
+    else if (strcmp(upper, "L") == 0) {
+      sniff_req = SNIFF_REQ_LS;
+      serial_println_nb("[+] Switching to Low-Speed...");
+    }
+    else if (strcmp(upper, "R") == 0) {
+      sniff_req = SNIFF_REQ_RESET;
+      serial_println_nb("[+] Resetting counters...");
+    }
+    else if (strcmp(upper, "S") == 0) {
+      sniffer_print_stats();
+    }
+    else if (strcmp(upper, "SOF") == 0) {
+      sniffer_show_sof = !sniffer_show_sof;
+      serial_println_nb("[+] SOF output: %s", sniffer_show_sof ? "ON" : "OFF");
+    }
+    else if (strcmp(upper, "RAW") == 0) {
+      sniffer_print_raw();
+    }
+    else if (strcmp(upper, "REBOOT") == 0) {
+      serial_println_nb("[+] Rebooting...");
+      delay(500);
+      swreset();
+    }
+    else if (strcmp(keyword, "LS") == 0 || strcmp(keyword, "DIR") == 0 ||
+             strcmp(keyword, "CAT") == 0 || strcmp(keyword, "TYPE") == 0 ||
+             strcmp(keyword, "SCAN") == 0 || strcmp(keyword, "INSPECT") == 0 ||
+             strcmp(keyword, "BROWSE") == 0 || strcmp(keyword, "WIPE") == 0) {
+      serial_println_nb("[!] %s not available in Sniffer mode", keyword);
+    }
+    else if (strlen(upper) > 0) {
+      serial_println_nb("[!] Unknown command: %s (type HELP)", cmd);
+    }
+    return;
   }
 
   if (strcmp(keyword, "LS") == 0 || strcmp(keyword, "DIR") == 0) {
@@ -1748,6 +2161,7 @@ void process_serial_command(const char* cmd) {
     SerialTinyUSB.println("HELP     - Show this help");
     SerialTinyUSB.println("STATUS   - Show current status");
     SerialTinyUSB.println("LAST     - Show last device info (forensics)");
+    SerialTinyUSB.println("U2S      - Show usb2shell (CVE-2026-98232) verdict");
     SerialTinyUSB.println("RESET    - Reset counters");
     SerialTinyUSB.println("REBOOT   - Reboot device");
     SerialTinyUSB.println("VERBOSE  - Toggle verbose mode");
@@ -1767,6 +2181,9 @@ void process_serial_command(const char* cmd) {
   }
   else if (strcmp(upper, "LAST") == 0) {
     print_last_device();
+  }
+  else if (strcmp(upper, "U2S") == 0) {
+    print_usb2shell();
   }
   else if (strcmp(upper, "RESET") == 0) {
     hid_event_num = 0;
@@ -1803,7 +2220,10 @@ void process_serial_command(const char* cmd) {
     }
   }
   else if (strcmp(upper, "CLEAR") == 0) {
+    mutex_enter_blocking(&last_device_mutex);
     memset(&last_device, 0, sizeof(last_device));
+    last_device.magic = LAST_DEVICE_MAGIC;
+    mutex_exit(&last_device_mutex);
     SerialTinyUSB.println("[+] Last device info cleared");
   }
   else if (strcmp(upper, "WIPE") == 0) {
@@ -1830,8 +2250,8 @@ void process_serial_command(const char* cmd) {
 void print_status() {
   SerialTinyUSB.println("\r\n=== CERBERUS STATUS ===");
   SerialTinyUSB.printf("Version: %s\r\n", VERSION);
-  SerialTinyUSB.printf("Uptime: %lu ms\r\n", to_ms_since_boot(get_absolute_time()));
-  SerialTinyUSB.printf("HID Events: %u\r\n", hid_event_num);
+  SerialTinyUSB.printf("Uptime: %lu ms\r\n", (unsigned long)to_ms_since_boot(get_absolute_time()));
+  SerialTinyUSB.printf("HID Events: %u\r\n", (unsigned)hid_event_num);
   SerialTinyUSB.printf("HID Speed: %.1f keys/sec\r\n", hid_current_speed);
   SerialTinyUSB.printf("Speed Alert: %s\r\n", hid_speed_alert ? "YES" : "no");
   SerialTinyUSB.printf("Verbose: %s\r\n", verbose_mode ? "ON" : "OFF");
@@ -1840,7 +2260,7 @@ void print_status() {
   dev_info_t* dev = get_first_mounted_device();
   if (dev != NULL) {
     SerialTinyUSB.printf("Connected: VID=%04X PID=%04X\r\n",
-                         dev->desc_device.idVendor, dev->desc_device.idProduct);
+                         (unsigned)dev->desc_device.idVendor, (unsigned)dev->desc_device.idProduct);
   } else {
     SerialTinyUSB.println("Connected: none");
   }
@@ -1848,53 +2268,146 @@ void print_status() {
 }
 
 void print_last_device() {
+  last_device_info_t snap;
+  mutex_enter_blocking(&last_device_mutex);
+  snap = last_device;
+  mutex_exit(&last_device_mutex);
+
   SerialTinyUSB.println("\r\n=== LAST DEVICE (FORENSICS) ===");
-  if (last_device.vid == 0 && last_device.pid == 0) {
+  if (snap.magic != LAST_DEVICE_MAGIC || (snap.vid == 0 && snap.pid == 0)) {
     SerialTinyUSB.println("No device recorded");
   } else {
-    SerialTinyUSB.printf("VID:PID      : %04X:%04X\r\n", last_device.vid, last_device.pid);
-    SerialTinyUSB.printf("Class        : %u/%u\r\n", last_device.device_class, last_device.device_subclass);
-    SerialTinyUSB.printf("Manufacturer : %s\r\n", last_device.manufacturer);
-    SerialTinyUSB.printf("Product      : %s\r\n", last_device.product);
-    SerialTinyUSB.printf("Serial       : %s\r\n", last_device.serial);
-    SerialTinyUSB.printf("HID Events   : %u\r\n", last_device.hid_events);
-    SerialTinyUSB.printf("Max Speed    : %.1f keys/sec\r\n", last_device.max_hid_speed);
-    SerialTinyUSB.printf("Suspicious   : %s\r\n", last_device.was_suspicious ? "YES" : "no");
-    if (last_device.was_suspicious) {
-      SerialTinyUSB.printf("Reason       : %s\r\n", last_device.suspicious_reason);
+    SerialTinyUSB.printf("VID:PID      : %04X:%04X\r\n", (unsigned)snap.vid, (unsigned)snap.pid);
+    SerialTinyUSB.printf("Class        : %u/%u\r\n", (unsigned)snap.device_class, (unsigned)snap.device_subclass);
+    SerialTinyUSB.printf("Manufacturer : %s\r\n", snap.manufacturer);
+    SerialTinyUSB.printf("Product      : %s\r\n", snap.product);
+    SerialTinyUSB.printf("Serial       : %s\r\n", snap.serial);
+    SerialTinyUSB.printf("HID Events   : %u\r\n", (unsigned)snap.hid_events);
+    SerialTinyUSB.printf("Max Speed    : %.1f keys/sec\r\n", snap.max_hid_speed);
+    SerialTinyUSB.printf("Suspicious   : %s\r\n", snap.was_suspicious ? "YES" : "no");
+    if (snap.was_suspicious) {
+      SerialTinyUSB.printf("Reason       : %s\r\n", snap.suspicious_reason);
     }
-    SerialTinyUSB.printf("Timestamp    : %lu ms after boot\r\n", last_device.timestamp);
+    SerialTinyUSB.printf("Timestamp    : %lu ms after boot\r\n", (unsigned long)snap.timestamp);
   }
   SerialTinyUSB.println("===============================\r\n");
 }
 
+//
+// usb2shell (CVE-2026-98232) reporting
+//
+// The probe (core1) replays the SCSI interrogation the Linux kernel performs
+// while scanning a mass-storage device and flags the MODE SENSE header that
+// only a malicious device produces. Serial output is direct (same pattern as
+// the rest of this branch); the OLED alert is deferred to core0 via
+// g_u2sAlertReq/g_u2sAlertVerdict because I2C is core0-only.
+//
+static void u2s_print_detail(uint8_t daddr, const u2s_result_t *r) {
+  char flagbuf[64];
+  u2s_flag_text(r->flags, flagbuf, sizeof(flagbuf));
+
+  SerialTinyUSB.printf("\r\n=== usb2shell (CVE-2026-98232) dev %u ===\r\n",
+                       (unsigned)daddr);
+  SerialTinyUSB.printf("  verdict       : %s\r\n", u2s_verdict_name(r->verdict));
+  SerialTinyUSB.printf("  flags         : %s\r\n", flagbuf);
+  SerialTinyUSB.printf("  INQUIRY ver   : 0x%02x (kernel scsi_level %u)\r\n",
+                       (unsigned)r->inquiry_version, (unsigned)r->scsi_level);
+  SerialTinyUSB.printf("  vendor        : '%.8s'%s\r\n", r->vendor,
+                       r->ata_via_vpd ? "  (ATA via VPD 0x89)"
+                                      : (r->is_ata ? "  (ATA bridge)" : ""));
+  if (r->vpd89_len != 0) {
+    SerialTinyUSB.printf("  VPD 0x89      : present (page len %u)\r\n",
+                         (unsigned)r->vpd89_len);
+  }
+  SerialTinyUSB.printf("  CDL claimed   : %s (CDLP %u)\r\n",
+                       r->cdl_claimed ? "yes" : "no", (unsigned)r->cdlp);
+  SerialTinyUSB.printf("  MODE SENSE(%s): %u bytes, mode data %u (= %u), block descr %u\r\n",
+                       (r->variant == 2) ? "6" : "10", (unsigned)r->rx_bytes,
+                       (unsigned)r->mode_data_length, (unsigned)r->data_length,
+                       (unsigned)r->block_descriptor_len);
+  SerialTinyUSB.printf("  vulnerable kr : offset %lu, len %u",
+                       (unsigned long)r->kernel_offset, (unsigned)r->kernel_len);
+  if (r->flags & U2S_FLAG_UNDERFLOW) SerialTinyUSB.print("  <- length wraps to 64");
+  SerialTinyUSB.println();
+  if (r->flags & U2S_FLAG_OOB_CLEAR) {
+    SerialTinyUSB.println("                  stack byte clobbered outside the 64-byte buffer");
+  }
+  if (r->flags & U2S_FLAG_OOB_LEAK) {
+    SerialTinyUSB.println("                  MODE SELECT would return kernel stack to the device");
+  }
+}
+
+void print_usb2shell() {
+  uint8_t addr = 0;
+  const u2s_result_t *r = u2s_probe_last(&addr);
+
+  if (r == NULL) {
+    SerialTinyUSB.println("usb2shell: no mass-storage device probed yet");
+    return;
+  }
+  u2s_print_detail(addr, r);
+}
+
+// Called from u2s_probe_task() (loop1 / core1) when a probe finishes.
+void u2s_report_cb(uint8_t daddr, const u2s_result_t *r) {
+  u2s_print_detail(daddr, r);
+
+  if (r->verdict == U2S_VERDICT_HOSTILE || r->verdict == U2S_VERDICT_CAPABLE) {
+    mutex_enter_blocking(&last_device_mutex);
+    last_device.was_suspicious = true;
+    const char *reason = (r->verdict == U2S_VERDICT_HOSTILE) ? "usb2shell"
+                                                              : "ATA+CDL";
+    strncpy(last_device.suspicious_reason, reason,
+            sizeof(last_device.suspicious_reason) - 1);
+    last_device.suspicious_reason[sizeof(last_device.suspicious_reason) - 1] = '\0';
+    mutex_exit(&last_device_mutex);
+  }
+
+  if (r->verdict >= U2S_VERDICT_SUSPECT) {
+    g_u2sAlertVerdict = r->verdict;
+    g_u2sAlertReq = true;
+  }
+}
+
 void save_device_info(dev_info_t* dev, tusb_desc_device_t* desc) {
+  mutex_enter_blocking(&last_device_mutex);
+  last_device.magic = LAST_DEVICE_MAGIC;
   last_device.vid = desc->idVendor;
   last_device.pid = desc->idProduct;
   last_device.device_class = desc->bDeviceClass;
   last_device.device_subclass = desc->bDeviceSubClass;
   strncpy(last_device.manufacturer, (char*)dev->manufacturer, sizeof(last_device.manufacturer) - 1);
+  last_device.manufacturer[sizeof(last_device.manufacturer) - 1] = '\0';
   strncpy(last_device.product, (char*)dev->product, sizeof(last_device.product) - 1);
+  last_device.product[sizeof(last_device.product) - 1] = '\0';
   strncpy(last_device.serial, (char*)dev->serial, sizeof(last_device.serial) - 1);
+  last_device.serial[sizeof(last_device.serial) - 1] = '\0';
   last_device.timestamp = to_ms_since_boot(get_absolute_time());
   last_device.hid_events = 0;
   last_device.max_hid_speed = 0;
   last_device.was_suspicious = false;
   last_device.suspicious_reason[0] = '\0';
+  mutex_exit(&last_device_mutex);
 }
 
 void update_hid_speed() {
   uint32_t now = to_ms_since_boot(get_absolute_time());
 
   if (now - hid_window_start > HID_SPEED_WINDOW_MS) {
-    if (hid_window_count > 0) {
-      hid_current_speed = (float)hid_window_count * 1000.0f / (float)HID_SPEED_WINDOW_MS;
+    hid_current_speed = (float)hid_window_count * 1000.0f / (float)HID_SPEED_WINDOW_MS;
 
-      if (hid_current_speed > HID_SPEED_THRESHOLD && !hid_speed_alert) {
+    if (hid_current_speed > HID_SPEED_THRESHOLD) {
+      if (!hid_speed_alert) {
         hid_speed_alert = true;
         hid_speed_reported = false;
       }
+    } else if (hid_current_speed < HID_SPEED_THRESHOLD * 0.5f) {
+      // Rearm with hysteresis so the alert does not flicker around the
+      // threshold; re-triggers once the rate climbs above it again.
+      if (hid_speed_alert) hid_speed_reported = false;
+      hid_speed_alert = false;
     }
+
     hid_window_start = now;
     hid_window_count = 0;
   }

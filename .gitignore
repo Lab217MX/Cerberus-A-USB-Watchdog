@@ -1,3 +1,5 @@
 memoria.md
 Software/Cerberus/build/
 Software/test
+# Copias locales de proyectos ajenos (no rastrear)
+external/

@@ -96,12 +96,17 @@ The idea is simple: **Cerberus sits between your computer and the USB you want t
 
 ### Step by step
 
-1. **Power Cerberus.** Connect it to your computer with a USB cable (the RP2040's native port). On boot, the OLED shows the home screen with "Self-Test:ok" and the LED turns **blue**: ready to go.
+1. **Power Cerberus.** Connect it to your computer with a USB cable (the RP2040's native port). On boot, the OLED shows a **mode menu for 8 seconds**: **Ok** (or `2` / `s` over serial) starts **Sniffer** mode, **Bak** (or `1` / `c`) starts **Cerberus**, and no input defaults to **Cerberus**. In Cerberus mode the OLED shows the home screen with "Self-Test:ok" and the LED turns **blue**: ready to go.
 2. **Plug the suspicious USB** into Cerberus's host port (not into your computer).
 3. **Watch the reaction in real time.** Cerberus pretends to be a PC and lets the device act. The screen, the LED, and the serial console tell you immediately what it's trying to do.
 4. **Read the verdict** using the indicator table below: blue = normal, red/orange/magenta = suspicious.
 5. **Inspect a storage device.** When a mass-storage drive is attached, the OLED shows a **Mass storage** detection screen; press **Ok** to open the options menu — **Info** (USB descriptors), **Files** (the magic-byte file analyzer), and **Wipe** (neutralize partition tables). In the file analyzer, pick any file to see its detected type, size, and a hex view, plus a warning if it hides an executable/appended payload.
 6. **(Optional) Dig deeper over serial** for forensic analysis, keystroke capture, and the `SCAN` / `INSPECT` commands (see below).
+
+### Boot modes
+
+- **Cerberus** (default) — the USB watchdog described on this page: detection, on-device file analyzer, and manual wipe.
+- **Sniffer** — a passive bus capture plus a transparent USB proxy. The suspicious device (DUT) plugged into Cerberus's host port appears on your PC as if connected directly: Mass Storage (LUN 0) and **boot** HID keyboard/mouse are forwarded, while Cerberus passively captures the bus on GP0/GP1 (PIO, inverted polarity from Pico-PIO-USB) and decodes it. With no DUT the exposed drive stays "no medium" — the bait ramdisk is never shown. Serial commands are `F` (full-speed), `L` (low-speed), `R` (reset counters), `S` (stats), `SOF`, `RAW`, and `REBOOT`; an 8 s hardware watchdog is armed only in this mode. Limitations: single LUN, 512-byte blocks only, boot-protocol HID only, and the explorer/wipe/usb2shell probe are disabled (the MSC pipe is reserved for the proxy).
 
 ### Screen and LED indicators
 
@@ -144,6 +149,7 @@ Connect over serial (SerialTinyUSB) and type these commands:
 | `HELP`     | Show the list of commands                  |
 | `STATUS`   | Current device status                      |
 | `LAST`     | Forensic info on the last connected device |
+| `U2S`      | Reprint the last usb2shell (CVE-2026-98232) verdict |
 | `RESET`    | Reset counters                             |
 | `REBOOT`   | Reboot the device                          |
 | `VERBOSE`  | Toggle verbose mode                        |
@@ -221,8 +227,10 @@ The firmware uses both cores of the RP2040:
 - **MSC emulation**: Virtual RAM disk that detects README/AUTORUN reads and malicious writes.
 - **HID processing**: Decoding of keyboard/mouse reports with support for modifiers and special keys.
 - **File analyzer**: Read-only, multi-filesystem (FAT/exFAT/NTFS/ext/ISO9660) reader that recursively lists files, types them by magic bytes, and inspects ZIP archives and appended-payload signatures. Exposed on the OLED (**Files** menu) and over serial (`SCAN` / `INSPECT`).
+- **usb2shell probe**: Replays the Linux kernel's storage-scan SCSI sequence (INQUIRY, VPD 0x89, REPORT SUPPORTED OP CODES, MODE SENSE) to flag CVE-2026-98232 (read-only, never sends MODE SELECT). See [`Software/USB2SHELL.md`](Software/USB2SHELL.md).
+- **Sniffer mode**: Passive PIO+DMA USB capture (`USBSnifferPIO_RP2040` / `USBPacketDecoder`) plus a transparent proxy (`usb_proxy`) that forwards the DUT's MSC and boot HID to the PC. Enabled from the boot menu; disabled alongside the explorer/wipe in this mode.
 - **OLED interface**: Screen library (`GUI_Base.h`) with dedicated screens — home/self-test, mass-storage detection, options menu, descriptor pages, file list, hex viewer, wipe confirmation, HID/USB-Killer alerts — rendered only from core 0 to avoid cross-core I2C contention.
-- **Serial commands**: Text interface for debugging and forensics (HELP, STATUS, LAST, SCAN, INSPECT, WIPE, …).
+- **Serial commands**: Text interface for debugging and forensics (HELP, STATUS, LAST, SCAN, INSPECT, WIPE, U2S, …); the Sniffer mode has its own reduced command set.
 
 ### Companion App (cerberus_listener.py) — discontinued
 

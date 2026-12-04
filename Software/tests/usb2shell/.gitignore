@@ -1,0 +1,7 @@
+usb2shell_test_c
+usb2shell_test_cpp
+probe_sim_test
+probe_glue.o
+crc_test
+ramdisk_hash_test
+memoria.md
