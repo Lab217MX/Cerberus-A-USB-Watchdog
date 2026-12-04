@@ -908,8 +908,28 @@ void loop1() {
       sniff_restarting = false;
     }
 
-    // USB proxy: service one DUT SCSI transaction per pass (never blocks).
-    msc_proxy_task();
+    // I/O priority: while a DUT transaction is in flight, keep the host stack
+    // and the proxy advancing back-to-back. The Pico-PIO-USB driver moves about
+    // one bulk packet per USBHost.task() call, so a 16-sector window needs many
+    // passes; stepping sniffer.task() (1-2 ms under traffic) in between used to
+    // stretch it past Core 0's wait. The capture engine is serviced again as
+    // soon as the transfer completes (packet loss during I/O is expected).
+    for (;;) {
+      msc_proxy_task();
+      bool more = proxy_busy() ||
+                  (proxy_msc_state == PROXY_ST_READY && proxy_pending());
+      if (!more) break;
+      if (sniff_req != SNIFF_REQ_NONE) break;  // let Core 0's request through
+      USBHost.task();
+    }
+
+    // A request that has just landed must start on the next pass, without
+    // paying another decode slice first. Only skip when it can actually be
+    // serviced, so a stale request cannot starve the capture engine.
+    if (proxy_msc_state == PROXY_ST_READY && (proxy_busy() || proxy_pending())) {
+      return;
+    }
+
     sniffer.task();
     return;
   }

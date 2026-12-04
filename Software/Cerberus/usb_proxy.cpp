@@ -19,6 +19,12 @@ volatile uint32_t proxy_blocks = 0;
 volatile uint16_t proxy_block_size = 0;
 volatile uint32_t proxy_gen = 0;        // bumps when the DUT info above changes
 volatile uint32_t proxy_timeouts = 0;   // bridge waits that hit PROXY_TIMEOUT_MS
+volatile uint32_t proxy_cache_hits = 0;
+volatile uint32_t proxy_cache_misses = 0;
+volatile bool     proxy_cache_flush = false;
+
+// Core 1 read-ahead cache: one window of PROXY_CACHE_SECTORS sectors.
+#define PROXY_CACHE_SECTORS 16
 
 char proxy_inq_vendor[PROXY_INQ_VENDOR_LEN];
 char proxy_inq_product[PROXY_INQ_PRODUCT_LEN];
@@ -125,6 +131,10 @@ void proxy_apply_state(void) {
   if (g == seen) return;
   seen = g;
 
+  // The DUT identity/capacity changed and the device side will re-enumerate:
+  // drop Core 1's read-ahead window as well.
+  proxy_cache_flush = true;
+
   if (proxy_msc_state == PROXY_ST_READY && proxy_block_size == DISK_BLOCK_SIZE && proxy_blocks > 0) {
     usb_msc.setCapacity(proxy_blocks, proxy_block_size);
     usb_msc.setID(proxy_inq_vendor, proxy_inq_product, proxy_inq_rev);
@@ -193,8 +203,9 @@ void device_stack_watchdog(void) {
 static uint32_t proxy_tag_next = 1;
 
 // Core 0, in IRQ context (the device MSC callback runs inside tud_task from
-// the USB task IRQ): spin (sleep_ms yields in IRQ-safe SDK terms) until Core 1
-// answers. PROXY_TIMEOUT_MS keeps EP0 starvation under the host's CT timeout.
+// the USB task IRQ): spin (sleep_us yields in IRQ-safe SDK terms) until Core 1
+// answers. PROXY_TIMEOUT_MS bounds EP0 starvation; it is a safety net, not the
+// expected latency (a full read-ahead window can take a few tens of ms).
 static int32_t proxy_xfer(proxy_req_t* req) {
   if (proxy_msc_state != PROXY_ST_READY) return -1;
 
@@ -218,7 +229,7 @@ static int32_t proxy_xfer(proxy_req_t* req) {
       proxy_timeouts++;
       return -1;
     }
-    sleep_ms(1);
+    sleep_us(250);
   }
 }
 
@@ -276,10 +287,95 @@ static msc_cbw_t s_proxy_cbw;
 static uint8_t   s_proxy_inq[36] __attribute__((aligned(4)));
 static bool      s_proxy_busy = false;
 static uint32_t  s_proxy_busy_since = 0;
-static uint8_t   s_proxy_kind = 0;   // 0 idle, 1 INQUIRY, 2 proxy transfer
+static uint8_t   s_proxy_kind = 0;   // 0 idle, 1 INQUIRY, 2 direct xfer, 3 cache fill
 static uint32_t  s_proxy_tag = 0;
 static proxy_req_t s_proxy_req;
 static uint32_t  s_proxy_try_ms = 0;
+
+// Read-ahead cache owned by Core 1. The window is filled with one READ(10) of
+// up to PROXY_CACHE_SECTORS sectors and served to subsequent requests.
+static uint8_t  s_rd_cache[PROXY_CACHE_SECTORS * DISK_BLOCK_SIZE] __attribute__((aligned(4)));
+static uint32_t s_rd_cache_lba = 0;
+static uint16_t s_rd_cache_count = 0;
+static bool     s_rd_cache_valid = false;
+
+// Parameters of the window currently being filled.
+static uint32_t s_fill_lba = 0;
+static uint16_t s_fill_count = 0;
+static uint32_t s_fill_bytes = 0;
+
+static bool proxy_complete_cb(uint8_t daddr, const tuh_msc_complete_data_t* d);
+
+static void proxy_cache_invalidate(void) {
+  s_rd_cache_valid = false;
+}
+
+static void proxy_reply(const proxy_req_t* req, bool ok, int32_t result) {
+  // Core 0 waits for one tag at a time, so anything already in the response
+  // queue belongs to a transaction it timed out on. Drop it before publishing
+  // this response: a full (depth 1) queue would otherwise swallow the reply
+  // and turn a recovered transfer into a second timeout.
+  proxy_rsp_t stale;
+  while (queue_try_remove(&proxy_rsp_q, &stale)) {
+  }
+  proxy_rsp_t rsp;
+  rsp.tag = req->tag;
+  rsp.ok = ok;
+  rsp.result = result;
+  queue_try_add(&proxy_rsp_q, &rsp);
+}
+
+bool proxy_busy(void) {
+  return s_proxy_busy;
+}
+
+bool proxy_pending(void) {
+  return !queue_is_empty(&proxy_req_q);
+}
+
+// Serve a request entirely from the valid window. Caller checked coverage.
+static void proxy_cache_serve(const proxy_req_t* req, uint16_t bs) {
+  const uint8_t* src = s_rd_cache + (uint32_t)(req->lba - s_rd_cache_lba) * bs;
+  memcpy(req->buf, src, req->total_bytes);
+  proxy_reply(req, true, (int32_t)req->total_bytes);
+}
+
+static bool proxy_start_read(uint8_t lun, const proxy_req_t* req) {
+  s_proxy_req = *req;
+  s_proxy_tag = req->tag;
+  s_proxy_kind = 2;
+  if (!tuh_msc_read10(proxy_msc_addr, lun, req->buf, req->lba,
+                      req->block_count, proxy_complete_cb, 0)) {
+    s_proxy_kind = 0;
+    return false;
+  }
+  s_proxy_busy = true;
+  s_proxy_busy_since = to_ms_since_boot(get_absolute_time());
+  return true;
+}
+
+static void proxy_finish_cache_fill(const tuh_msc_complete_data_t* d, bool ok, uint32_t rx) {
+  (void)d;
+  uint16_t bs = proxy_block_size;
+
+  if (ok && bs != 0 && rx >= s_fill_bytes &&
+      s_proxy_req.lba >= s_fill_lba &&
+      (s_proxy_req.lba - s_fill_lba) + (s_proxy_req.total_bytes / bs) <= s_fill_count) {
+    s_rd_cache_lba = s_fill_lba;
+    s_rd_cache_count = s_fill_count;
+    s_rd_cache_valid = true;
+    proxy_cache_serve(&s_proxy_req, bs);
+    s_proxy_kind = 0;
+    return;
+  }
+
+  // Window read failed: drop the cache and retry the request directly so a
+  // CHECK CONDITION does not turn into a hard failure.
+  proxy_cache_invalidate();
+  if (!proxy_start_read(s_proxy_req.lun, &s_proxy_req)) {
+    proxy_reply(&s_proxy_req, false, -1);
+  }
+}
 
 static bool proxy_complete_cb(uint8_t daddr, const tuh_msc_complete_data_t* d) {
   (void)daddr;
@@ -312,21 +408,25 @@ static bool proxy_complete_cb(uint8_t daddr, const tuh_msc_complete_data_t* d) {
     return true;
   }
 
-  proxy_rsp_t rsp;
-  rsp.tag = s_proxy_tag;
-  rsp.ok = ok;
-  if (ok) {
-    rsp.result = (s_proxy_req.kind == 1) ? (int32_t)rx : (int32_t)s_proxy_req.total_bytes;
-  } else {
-    rsp.result = -1;
+  if (s_proxy_kind == 3) {
+    proxy_finish_cache_fill(d, ok, rx);
+    return true;
   }
-  queue_try_add(&proxy_rsp_q, &rsp);
+
+  proxy_reply(&s_proxy_req, ok,
+              ok ? ((s_proxy_req.kind == 1) ? (int32_t)rx : (int32_t)s_proxy_req.total_bytes)
+                 : -1);
   s_proxy_kind = 0;
   return true;
 }
 
 // Core 1, called once per loop1(): never blocks, one transaction in flight.
 void msc_proxy_task(void) {
+  if (proxy_cache_flush) {
+    proxy_cache_flush = false;
+    proxy_cache_invalidate();
+  }
+
   // A completion that never arrives (BOT abort, device gone) must not wedge the
   // proxy forever: after 1 s, drop the in-flight marker. The host MSC refuses a
   // new transfer while it is still busy, so this only unblocks bookkeeping; a
@@ -372,6 +472,53 @@ void msc_proxy_task(void) {
   proxy_req_t req;
   if (!queue_try_remove(&proxy_req_q, &req)) return;
 
+  uint16_t bs = proxy_block_size;
+
+  if (req.kind == 1 && bs != 0 && req.total_bytes <= PROXY_CACHE_SECTORS * DISK_BLOCK_SIZE) {
+    uint16_t nsec = (uint16_t)(req.total_bytes / bs);
+
+    // Hit: the whole request lies inside the cached window.
+    if (s_rd_cache_valid && req.lba >= s_rd_cache_lba &&
+        (req.lba - s_rd_cache_lba) + nsec <= s_rd_cache_count) {
+      proxy_cache_hits++;
+      proxy_cache_serve(&req, bs);
+      return;
+    }
+
+    // Miss: read a fresh window that starts at the requested LBA, clipped to
+    // the device end, and serve this request from it once complete.
+    proxy_cache_misses++;
+    uint32_t count = PROXY_CACHE_SECTORS;
+    if (proxy_blocks <= req.lba) {
+      proxy_cache_invalidate();
+      proxy_reply(&req, false, -1);
+      return;
+    }
+    uint32_t avail = proxy_blocks - req.lba;
+    if (avail < count) count = avail;
+    if (nsec == 0) nsec = 1;
+
+    s_fill_lba = req.lba;
+    s_fill_count = (uint16_t)count;
+    s_fill_bytes = count * bs;
+    s_proxy_req = req;
+    s_proxy_tag = req.tag;
+    s_proxy_kind = 3;
+
+    if (!tuh_msc_read10(proxy_msc_addr, req.lun, s_rd_cache, s_fill_lba,
+                        s_fill_count, proxy_complete_cb, 0)) {
+      s_proxy_kind = 0;
+      proxy_reply(&req, false, -1);
+      return;
+    }
+    s_proxy_busy = true;
+    s_proxy_busy_since = to_ms_since_boot(get_absolute_time());
+    return;
+  }
+
+  // Writes are write-through: no cached sector may survive them.
+  if (req.kind != 1) proxy_cache_invalidate();
+
   s_proxy_req = req;
   s_proxy_tag = req.tag;
   s_proxy_kind = 2;
@@ -389,11 +536,7 @@ void msc_proxy_task(void) {
     s_proxy_busy = true;
     s_proxy_busy_since = to_ms_since_boot(get_absolute_time());
   } else {
-    proxy_rsp_t rsp;
-    rsp.tag = req.tag;
-    rsp.ok = false;
-    rsp.result = -1;
-    queue_try_add(&proxy_rsp_q, &rsp);
+    proxy_reply(&req, false, -1);
     s_proxy_kind = 0;
   }
 }
@@ -405,6 +548,7 @@ void proxy_msc_mount(uint8_t dev_addr) {
   proxy_block_size = (uint16_t)tuh_msc_get_block_size(dev_addr, 0);
   s_proxy_busy = false;
   s_proxy_kind = 0;
+  proxy_cache_invalidate();
   s_proxy_try_ms = 0;
   proxy_msc_state = PROXY_ST_WAIT_INQ;
   SerialTinyUSB.println("[proxy] MSC DUT attached");
@@ -415,6 +559,7 @@ void proxy_msc_mount(uint8_t dev_addr) {
 
 void proxy_msc_umount(uint8_t dev_addr) {
   if (dev_addr != proxy_msc_addr) return;
+  proxy_cache_invalidate();
   proxy_msc_state = PROXY_ST_NONE;
   __dmb();
   proxy_gen++;

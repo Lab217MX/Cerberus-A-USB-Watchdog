@@ -327,6 +327,8 @@ void sniffer_print_stats() {
                     (unsigned long)proxy_blocks, (unsigned)proxy_block_size);
   serial_println_nb("Proxy HID : %s", usb_hid_active ? "on" : "off");
   serial_println_nb("Proxy TO  : %lu", (unsigned long)proxy_timeouts);
+  serial_println_nb("Proxy cache: %lu hit / %lu miss",
+                    (unsigned long)proxy_cache_hits, (unsigned long)proxy_cache_misses);
   serial_println_nb("=====================");
 }
 
