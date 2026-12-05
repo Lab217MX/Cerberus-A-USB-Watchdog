@@ -10,6 +10,7 @@
 #include "usb_sniffer.pio.h"
 #include "hardware/clocks.h"
 #include "hardware/irq.h"
+#include "hardware/timer.h"
 #include <string.h>
 
 #if SNIFFER_DMA_IRQ_INDEX == 0
@@ -54,6 +55,7 @@ USBSnifferPIO::USBSnifferPIO()
     _dma_chan[0] = -1;
     _dma_chan[1] = -1;
     memset(_dma_buf, 0, sizeof(_dma_buf));
+    for (uint i = 0; i < SNIFFER_DMA_BUF_COUNT; i++) _dma_buf_ts[i] = 0;
 }
 
 USBSnifferPIO::~USBSnifferPIO() {
@@ -76,6 +78,7 @@ bool USBSnifferPIO::begin(uint pin_dp, USBSpeed speed, uint pio_instance) {
     _ch1_next_slot        = 3u & SNIFFER_DMA_BUF_MASK;
     _ring_overruns        = 0;
     _ring_overruns_c0     = 0;
+    for (uint i = 0; i < SNIFFER_DMA_BUF_COUNT; i++) _dma_buf_ts[i] = 0;
     _warmup_remaining     = _warmup_config;
     _warmup_remaining_c0  = _warmup_config;
     /* configure() fixes the speed and resets state/counters but keeps a callback
@@ -170,14 +173,21 @@ USBSnifferPIO::dmaIrqHandler() {
         const uint8_t next_slot = self->_ch0_next_slot;
         dma_hw->ch[ch0].write_addr     = (uintptr_t)self->_dma_buf[next_slot];
         dma_hw->ch[ch0].transfer_count = SNIFFER_DMA_BUF_WORDS;
+        /* The slot that just completed is the one two positions behind the next
+         * target of this channel's 2-stride rotation. Stamp it before publishing
+         * the new write index so consumers see the capture time of the buffer. */
+        self->_dma_buf_ts[(next_slot + SNIFFER_DMA_BUF_COUNT - 2u) & SNIFFER_DMA_BUF_MASK] = timer_hw->timerawl;
         self->_ch0_next_slot = (next_slot + 2u) & SNIFFER_DMA_BUF_MASK;
+        __dmb();
         self->_dma_wr++;
     }
     if (pending & m1) {
         const uint8_t next_slot = self->_ch1_next_slot;
         dma_hw->ch[ch1].write_addr     = (uintptr_t)self->_dma_buf[next_slot];
         dma_hw->ch[ch1].transfer_count = SNIFFER_DMA_BUF_WORDS;
+        self->_dma_buf_ts[(next_slot + SNIFFER_DMA_BUF_COUNT - 2u) & SNIFFER_DMA_BUF_MASK] = timer_hw->timerawl;
         self->_ch1_next_slot = (next_slot + 2u) & SNIFFER_DMA_BUF_MASK;
+        __dmb();
         self->_dma_wr++;
     }
     /* The consumers own _dma_rd/_dma_rd_c0 and detect a lag on their own core:
@@ -307,6 +317,7 @@ USBSnifferPIO::task() {
         }
 
         const uint32_t slot = rd_idx & SNIFFER_DMA_BUF_MASK;
+        _decoder.setCaptureStamp(_dma_buf_ts[slot], rd_idx);
         _decoder.feedSamples(_dma_buf[slot], SNIFFER_DMA_BUF_WORDS);
         _dma_rd = rd_idx + 1u;
     } else {
@@ -336,11 +347,12 @@ USBSnifferPIO::task() {
         /* The previous slot is the one DMA refills next (index rd_idx + 3). Its last
          * SNIFFER_DUALCORE_TAIL_WORDS words, read first, stay intact until the DMA
          * reaches them, that many words before index rd_idx + 3 completes (two buffer
-         * periods, ~2.7 ms, after next_slot completes at Full-Speed with 1024 words; 48
-         * words are ~32 us). The overrun check fires when index rd_idx + 3 completes, so a
+         * periods, ~5.4 ms, after next_slot completes at Full-Speed with 2048 words; 48
+         * words are ~64 us). The overrun check fires when index rd_idx + 3 completes, so a
          * core that starts that late is still decoding then and gets reported. This is
          * buffer timing, not how long Core 0 may stall: the bench lost packets when it
          * stalled for 4 ms (docs/VERIFICATION.md, 2026-11-25). */
+        _decoder.setCaptureStamp(_dma_buf_ts[slot], rd_idx);
         _decoder.feedSamplesStriped(
             _dma_buf[slot], SNIFFER_DMA_BUF_WORDS,
             _dma_buf[next_slot], SNIFFER_DUALCORE_TAIL_WORDS,
@@ -376,6 +388,7 @@ USBSnifferPIO::taskCore0() {
     const uint32_t next_slot = (rd_idx + 1u) & SNIFFER_DMA_BUF_MASK;
 
     /* Same previous-slot timing as in task(). */
+    _decoder_c0.setCaptureStamp(_dma_buf_ts[slot], rd_idx);
     _decoder_c0.feedSamplesStriped(
         _dma_buf[slot], SNIFFER_DMA_BUF_WORDS,
         _dma_buf[next_slot], SNIFFER_DUALCORE_TAIL_WORDS,

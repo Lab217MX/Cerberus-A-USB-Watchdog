@@ -77,6 +77,8 @@ USBPacketDecoder::USBPacketDecoder(USBSpeed speed)
     , _emit_enabled(true)
     , _pkt_owned(true)
     , _packet_callback(nullptr)
+    , _capture_ts(0)
+    , _capture_seq(0)
 {
     reset();
 }
@@ -409,7 +411,8 @@ USBPacketDecoder::finalizePacket(uint8_t byte_count) {
     }
 
     USBPacket& pkt   = _pkt;
-    pkt.timestamp_us = timer_hw->timerawl;
+    pkt.timestamp_us = _capture_ts ? _capture_ts : timer_hw->timerawl;
+    pkt.capture_seq  = _capture_seq;
     pkt.pid          = pid_low;
     pkt.type         = kPidTypeTable[pid_low];
     pkt.crc_valid    = false;

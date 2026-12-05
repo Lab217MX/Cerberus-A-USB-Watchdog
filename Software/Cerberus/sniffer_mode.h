@@ -4,7 +4,7 @@
 #include <Arduino.h>
 #include <cstdint>
 
-#define SNIFFER_DMA_BUF_WORDS 1024
+#define SNIFFER_DMA_BUF_WORDS 2048
 #include "USBSnifferPIO_RP2040.h"
 #include "USBProtocol.h"
 
@@ -34,9 +34,12 @@ const unsigned char* cerberus_usbcable_bitmap();
 
 // One lock-free SPSC ring per decoding core (Core 1 even buffers, Core 0 odd
 // buffers), drained by Core 0 only. Callbacks never touch Serial or the OLED.
-#define PKT_RING_SIZE 32
+// Sized for a whole read-ahead window: Core 0 sits inside the MSC callback and
+// cannot print anything until the DUT transfer ends.
+#define PKT_RING_SIZE 128
 typedef struct {
   uint32_t timestamp_us;
+  uint32_t seq;              // DMA buffer index (bus order) for ring merging
   uint16_t frame_number;
   uint8_t type;
   uint8_t pid;
@@ -63,6 +66,9 @@ extern uint32_t sniff_print_drops;
 extern USBSnifferPIO sniffer;
 
 void sniff_loop_core0();
+// Decode one odd DMA slot, if any, honouring the Core-1 restart handshake.
+// Safe to call while Core 0 waits inside the device MSC callback.
+void sniff_service_core0_decode();
 void sniffer_print_stats();
 void show_sniffer_stats();
 void sniff_start(USBSpeed speed);
@@ -70,5 +76,6 @@ void sniffer_print_raw(void);
 void sniff_reset_rings();
 bool serial_write_nb(const char* s, size_t n);
 void serial_println_nb(const char* fmt, ...);
+bool sniffer_line_is_own_output(const char* line);
 
 #endif

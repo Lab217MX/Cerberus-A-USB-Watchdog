@@ -144,7 +144,8 @@ static inline USBPacketType classifyPID(uint8_t pid4) {
  */
 struct USBPacket {
     /* ── Metadata ────────────────────────────────────────────── */
-    uint32_t      timestamp_us;    ///< micros() when the decoder finished the packet (decode time, not bus time)
+    uint32_t      timestamp_us;    ///< Capture time of the DMA buffer that owns the packet
+    uint32_t      capture_seq;     ///< DMA buffer index the packet was captured in (bus order)
     USBPacketType type;            ///< High-level classification
     bool          crc_valid;       ///< @c true if CRC matches
 

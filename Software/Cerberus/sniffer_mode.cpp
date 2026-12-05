@@ -53,13 +53,23 @@ static void sniff_store(pkt_rec_t* ring, volatile uint32_t* head,
   }
 
   uint32_t h = *head;
-  if ((uint32_t)(h - *tail) >= PKT_RING_SIZE) {
+  uint32_t used = (uint32_t)(h - *tail);
+  if (used >= PKT_RING_SIZE) {
+    (*drops)++;
+    return;
+  }
+  // Overload policy: the CBW (31 B) and CSW (13 B) are short DATA packets, and
+  // losing one hides a whole transfer. Keep the last quarter of the ring for
+  // them and drop full-size payloads first.
+  if ((USBPacketType)pkt.type == USBPacketType::DATA && pkt.data_length >= 32
+      && used >= (PKT_RING_SIZE - PKT_RING_SIZE / 4)) {
     (*drops)++;
     return;
   }
 
   pkt_rec_t* r = &ring[h & (PKT_RING_SIZE - 1)];
   r->timestamp_us = pkt.timestamp_us;
+  r->seq = pkt.capture_seq;
   r->frame_number = pkt.frame_number;
   r->type = (uint8_t)pkt.type;
   r->pid = pkt.pid;
@@ -119,6 +129,17 @@ static bool sniff_pop(pkt_rec_t* ring, volatile uint32_t* head,
   if (t == *head) return false;
   *out = ring[t & (PKT_RING_SIZE - 1)];
   *tail = t + 1;
+  return true;
+}
+
+// Peek the oldest record without advancing the consumer index, so the two
+// per-core rings can be merged back into capture order before printing.
+static bool sniff_peek(pkt_rec_t* ring, volatile uint32_t* head,
+                       volatile uint32_t* tail, pkt_rec_t* out) {
+  uint32_t t = *tail;
+  __dmb();
+  if (t == *head) return false;
+  *out = ring[t & (PKT_RING_SIZE - 1)];
   return true;
 }
 
@@ -231,6 +252,52 @@ void serial_println_nb(const char* fmt, ...) {
   }
 }
 
+// Core 0: true if `line` is a piece of the device's own console output. The
+// device stack has no TX->RX loopback, but a host-side serial monitor/bridge
+// can echo everything we print; the shell must never treat that as a command.
+bool sniffer_line_is_own_output(const char* line) {
+  const char* p = line;
+  while (*p == ' ' || *p == '\t') p++;
+
+  // Capture lines: "[  1234567] IN    addr=.." (see sniff_print_packet).
+  if (*p == '[') {
+    const char* q = p + 1;
+    while (*q == ' ') q++;
+    if (*q >= '0' && *q <= '9') {
+      while (*q >= '0' && *q <= '9') q++;
+      if (*q == ']') {
+        q++;
+        while (*q == ' ') q++;
+        static const char* const labels[] = {
+          "OUT", "IN", "SOF", "SETUP", "DATA0", "DATA1", "ACK", "NAK", "STALL", "PRE"
+        };
+        for (uint8_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+          const char* l = labels[i];
+          uint8_t k = 0;
+          while (l[k] && q[k] == l[k]) k++;
+          if (l[k] == '\0') return true;
+        }
+      }
+    }
+  }
+
+  static const char* const prefixes[] = {
+    "[sniffer]", "[proxy]", "[+]", "[!]", "[menu]", "===", "BTN ", "No input",
+    "Capture", "Running", "Decode", "Clock", "Buffers", "Packets", "CRC err",
+    "SYNC err", "Stuff err", "Overflow", "Truncated", "FIFO over", "Ring drops", "CDC full",
+    "SOF seen", "HID:", "clkdiv", "pad level", "burst ", "last buffer",
+    "logical[", "HELP   -", "F      -", "L      -", "R      -",
+    "S      -", "SOF    -", "RAW    -", "REBOOT -"
+  };
+  for (uint8_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+    const char* pfx = prefixes[i];
+    const char* s = p;
+    while (*pfx && *s == *pfx) { s++; pfx++; }
+    if (*pfx == '\0') return true;
+  }
+  return false;
+}
+
 static int sniff_append(char* buf, int cap, int pos, const char* fmt, ...) {
   if (pos >= cap - 1) return cap - 1;
   va_list ap;
@@ -261,19 +328,21 @@ static void sniff_print_packet(const pkt_rec_t* r) {
     }
   } else if ((USBPacketType)r->type == USBPacketType::DATA) {
     n = sniff_append(out, sizeof(out), n, " len=%-2u  ", (unsigned)r->data_length);
-    for (uint8_t i = 0; i < r->data_length && i < 32; i++) {
+    for (uint8_t i = 0; i < r->data_length; i++) {
       n = sniff_append(out, sizeof(out), n, "%02X ", r->data[i]);
     }
-    if (r->data_length > 32) n = sniff_append(out, sizeof(out), n, "...");
   }
 
   if ((USBPacketType)r->type != USBPacketType::HANDSHAKE) {
     n = sniff_append(out, sizeof(out), n, " [%s]", r->crc_valid ? "OK" : "CRC_ERR");
   }
 
-  // HID keyboard heuristic (8-byte DATA0/DATA1 with a valid CRC).
+  // HID boot-keyboard heuristic: 8-byte DATA on a real endpoint, byte 1
+  // reserved to zero. Without the endpoint check every 8-byte control payload
+  // (descriptors, SCSI CDBs) was reported as a keyboard report.
   if ((r->pid == USBPID::DATA0 || r->pid == USBPID::DATA1)
-      && r->data_length == 8 && r->crc_valid) {
+      && r->endp != 0 && r->data_length == 8 && r->crc_valid
+      && r->data[1] == 0) {
     n = sniff_append(out, sizeof(out), n, "\r\n   HID:");
     bool any_mod = false;
     for (uint8_t b = 0; b < 8; b++) {
@@ -295,9 +364,7 @@ static void sniff_print_packet(const pkt_rec_t* r) {
   }
 
   n = sniff_append(out, sizeof(out), n, "\r\n");
-  if (!serial_write_nb(out, (size_t)n)) {
-    sniff_print_drops++;
-  }
+  if (!serial_write_nb(out, (size_t)n)) sniff_print_drops++;
 }
 
 void sniffer_print_stats() {
@@ -316,9 +383,10 @@ void sniffer_print_stats() {
   serial_println_nb("SYNC err  : %lu", (unsigned long)st.sync_errors);
   serial_println_nb("Stuff err : %lu", (unsigned long)st.stuffing_errors);
   serial_println_nb("Overflow  : %lu", (unsigned long)st.overflow_errors);
+  serial_println_nb("Truncated : %lu", (unsigned long)st.truncated_errors);
   serial_println_nb("FIFO over : %lu", (unsigned long)st.fifo_overruns);
   serial_println_nb("Ring drops: %lu", (unsigned long)(sniff_drop_c1 + sniff_drop_c0));
-  serial_println_nb("Print drop: %lu", (unsigned long)sniff_print_drops);
+  serial_println_nb("CDC full  : %lu (lines dropped)", (unsigned long)sniff_print_drops);
   serial_println_nb("SOF seen  : %lu%s", (unsigned long)sniff_sof_count,
                     sniffer_show_sof ? " (shown)" : " (filtered)");
   const char* msc = (proxy_msc_state == PROXY_ST_READY) ? "ready"
@@ -450,6 +518,18 @@ void show_sniffer_stats() {
   display.setFont(NULL);
 }
 
+// Decode one odd DMA slot. Called from the Core 0 loop and from the proxy wait
+// inside the device MSC callback, where Core 0 would otherwise sit idle while
+// the DMA ring laps and the start of every DUT transfer (the CBW) is lost.
+void sniff_service_core0_decode() {
+  // Also called from the USB IRQ (MSC callback): never re-enter taskCore0().
+  if (sniff_req != SNIFF_REQ_NONE || sniff_restarting || sniff_core0_in_task) return;
+  sniff_core0_in_task = true;
+  __dmb();
+  if (!sniff_restarting) sniffer.taskCore0();
+  sniff_core0_in_task = false;
+}
+
 // Core 0 side of SNIFFER mode: decode odd buffers, then print a bounded batch
 // so the next taskCore0() call is only a few hundred microseconds away.
 void sniff_loop_core0() {
@@ -465,28 +545,38 @@ void sniff_loop_core0() {
   // Stay out of the DMA ring while Core 1 is re-arming it for a speed change.
   // Publish taskCore0() activity so Core 1's teardown never races us.
   if (sniff_req == SNIFF_REQ_NONE && !sniff_restarting) {
-    sniff_core0_in_task = true;
-    __dmb();
-    if (sniff_restarting) {
-      sniff_core0_in_task = false;
-    } else {
-      sniffer.taskCore0();
+    sniff_service_core0_decode();
 
-      // Bounded burst: a few lines and a few hundred microseconds per pass, so
-      // tud_task() is serviced again almost immediately. Anything that does not
-      // fit is dropped and counted; the rings absorb the backlog.
-      uint32_t t0 = time_us_32();
-      pkt_rec_t rec;
-      for (uint8_t n = 0; n < SNIFF_MAX_LINES; n++) {
-        if ((time_us_32() - t0) > SNIFF_PRINT_BUDGET_US) break;
-        bool got = sniff_pop(sniff_ring_c0, &sniff_head_c0, &sniff_tail_c0, &rec);
-        if (!got) {
-          got = sniff_pop(sniff_ring_c1, &sniff_head_c1, &sniff_tail_c1, &rec);
-        }
-        if (!got) break;
-        sniff_print_packet(&rec);
-      }
-      sniff_core0_in_task = false;
+    // Bounded burst: a few lines and a few hundred microseconds per pass, so
+    // tud_task() is serviced again almost immediately. A line that does not fit
+    // in the CDC is dropped: blocking here starves the rings and loses the
+    // newest packets (the CSW that ends every transfer).
+    uint32_t t0 = time_us_32();
+    for (uint8_t n = 0; n < SNIFF_MAX_LINES; n++) {
+      if ((time_us_32() - t0) > SNIFF_PRINT_BUDGET_US) break;
+
+      // Merge the two per-core rings by capture order (DMA buffer index) so
+      // the printed stream stays monotonic even if one core decodes later.
+      pkt_rec_t a, b;
+      bool ha = sniff_peek(sniff_ring_c0, &sniff_head_c0, &sniff_tail_c0, &a);
+      bool hb = sniff_peek(sniff_ring_c1, &sniff_head_c1, &sniff_tail_c1, &b);
+      if (!ha && !hb) break;
+
+      bool take0;
+      if (ha && hb) take0 = (int32_t)(a.seq - b.seq) <= 0;
+      else          take0 = ha;
+
+      pkt_rec_t rec = take0 ? a : b;
+      // Do not print a packet from buffer S until the other core has decoded
+      // every buffer it owns before S; otherwise an older packet could still
+      // arrive after this one and break monotonicity.
+      uint32_t other = take0 ? sniffer.nextDecodeIndex()
+                             : sniffer.nextDecodeIndexCore0();
+      if ((int32_t)(other - rec.seq) <= 0) break;
+
+      if (take0) sniff_pop(sniff_ring_c0, &sniff_head_c0, &sniff_tail_c0, &rec);
+      else       sniff_pop(sniff_ring_c1, &sniff_head_c1, &sniff_tail_c1, &rec);
+      sniff_print_packet(&rec);
     }
   }
 

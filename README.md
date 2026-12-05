@@ -108,6 +108,44 @@ The idea is simple: **Cerberus sits between your computer and the USB you want t
 - **Cerberus** (default) — the USB watchdog described on this page: detection, on-device file analyzer, and manual wipe.
 - **Sniffer** — a passive bus capture plus a transparent USB proxy. The suspicious device (DUT) plugged into Cerberus's host port appears on your PC as if connected directly: Mass Storage (LUN 0) and **boot** HID keyboard/mouse are forwarded, while Cerberus passively captures the bus on GP0/GP1 (PIO, inverted polarity from Pico-PIO-USB) and decodes it. With no DUT the exposed drive stays "no medium" — the bait ramdisk is never shown. Serial commands are `F` (full-speed), `L` (low-speed), `R` (reset counters), `S` (stats), `SOF`, `RAW`, and `REBOOT`; an 8 s hardware watchdog is armed only in this mode. Limitations: single LUN, 512-byte blocks only, boot-protocol HID only, and the explorer/wipe/usb2shell probe are disabled (the MSC pipe is reserved for the proxy).
 
+### Screens
+
+<p align="center">
+  <img src="docs/screens/home.png" alt="Cerberus home screen: Self-Test:ok" width="300">
+  <img src="docs/screens/sniffer.png" alt="Sniffer statistics screen" width="300">
+</p>
+
+<p align="center"><sub>Cerberus home screen and Sniffer statistics screen, rendered from the firmware's own 128×64 fonts and bitmaps.</sub></p>
+
+#### Sniffer capture quality
+
+The capture path is tuned to lose as little as possible while the proxy is forwarding the DUT to the PC:
+
+- **Dual-core decoding.** Core 1 decodes the even DMA buffers and Core 0 the odd ones. Every packet carries its DMA buffer index and completion timestamp, and the two per-core record rings are merged by that index, so the printed stream stays in bus order even when one core falls behind.
+- **Deeper DMA ring.** Four 2048-word buffers (8 KB each, 32 KB total) hold ~2.7 ms of Full-Speed traffic each — ~10.9 ms for the whole ring — which covers the stalls while Core 0 is inside a DUT transfer.
+- **Proxy-aware decoding.** The proxy decodes one DMA slot per `USBHost.task()` pass and again while it waits for the device, so the CBW that starts every forwarded transfer is not overwritten before it is read.
+- **Short-packet priority.** Each record ring holds 128 packets. Above 75 % occupancy, full 64-byte payloads are dropped first and the last quarter is reserved for short packets: the CBW (31 B) and CSW (13 B) that delimit every MSC transaction survive a saturated bus.
+- **Full payloads.** Up to 64 bytes are printed per DATA packet (no `...` truncation), so `Software/sniffer2pcap.py` can rebuild the CRC16 and write a complete pcapng.
+- **No false keyboards.** The HID heuristic only fires on 8-byte DATA on a non-zero endpoint with byte 1 = 0, so control descriptors and SCSI CDBs are no longer reported as keystrokes.
+- **Clean console.** The shell ignores lines that are its own echoed output (host-side serial monitors), and an already-attached DUT is re-enumerated once capture is running so the whole enumeration is on camera.
+
+Measured on hardware (Full-Speed, host reading the DUT through the proxy, 15 s windows; before = 1024-word buffers and drop-newest rings, after = 2048-word buffers + short-packet priority):
+
+| Metric | Before | After |
+|---|---:|---:|
+| FIFO overruns | 644 | 75–120 |
+| CBW captured | 32/53 | 60/60 |
+| CSW captured | 18/53 | 48/60 |
+| CRC / stuffing / overflow / truncated errors | 0 | 0 |
+
+The remaining record-ring drops are the serial link: the full text of a saturated 12 Mbps bus does not fit in the CDC throughput, and `CDC full` counts the dropped lines. `SYNC err` around 25 % is a known SOF that straddles a DMA buffer boundary, not corruption.
+
+To capture to a file for Wireshark:
+
+```bash
+python3 Software/sniffer2pcap.py --port /dev/ttyACM0 capture.pcapng
+```
+
 ### Screen and LED indicators
 
 | Event                       | OLED message       | LED color |
@@ -228,7 +266,7 @@ The firmware uses both cores of the RP2040:
 - **HID processing**: Decoding of keyboard/mouse reports with support for modifiers and special keys.
 - **File analyzer**: Read-only, multi-filesystem (FAT/exFAT/NTFS/ext/ISO9660) reader that recursively lists files, types them by magic bytes, and inspects ZIP archives and appended-payload signatures. Exposed on the OLED (**Files** menu) and over serial (`SCAN` / `INSPECT`).
 - **usb2shell probe**: Replays the Linux kernel's storage-scan SCSI sequence (INQUIRY, VPD 0x89, REPORT SUPPORTED OP CODES, MODE SENSE) to flag CVE-2026-98232 (read-only, never sends MODE SELECT). See [`Software/USB2SHELL.md`](Software/USB2SHELL.md).
-- **Sniffer mode**: Passive PIO+DMA USB capture (`USBSnifferPIO_RP2040` / `USBPacketDecoder`) plus a transparent proxy (`usb_proxy`) that forwards the DUT's MSC and boot HID to the PC. Enabled from the boot menu; disabled alongside the explorer/wipe in this mode.
+- **Sniffer mode**: Passive PIO+DMA USB capture (`USBSnifferPIO_RP2040` / `USBPacketDecoder`) with dual-core striped decoding over a 32 KB DMA ring, plus a transparent proxy (`usb_proxy`) that forwards the DUT's MSC and boot HID to the PC. Packets are stamped with the DMA buffer index/completion time and the per-core rings are merged in bus order; under overload, short CBW/CSW packets take priority over full payloads. Enabled from the boot menu; the explorer/wipe/usb2shell probe are disabled in this mode.
 - **OLED interface**: Screen library (`GUI_Base.h`) with dedicated screens — home/self-test, mass-storage detection, options menu, descriptor pages, file list, hex viewer, wipe confirmation, HID/USB-Killer alerts — rendered only from core 0 to avoid cross-core I2C contention.
 - **Serial commands**: Text interface for debugging and forensics (HELP, STATUS, LAST, SCAN, INSPECT, WIPE, U2S, …); the Sniffer mode has its own reduced command set.
 

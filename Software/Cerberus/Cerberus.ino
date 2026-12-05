@@ -221,6 +221,27 @@ volatile bool clock_ready = false;  // Core 0 finished the init Core 1 depends o
 volatile uint8_t boot_mode = BOOT_MODE_CERBERUS;
 volatile bool boot_mode_ready = false;
 
+// SNIFFER mode: one-shot DUT bus reset scheduled after sniff_start(), so the
+// host stack re-enumerates an already-attached DUT while capture is running.
+static bool     dut_reenum_pending = false;
+static uint32_t dut_reenum_at = 0;
+
+// Drive SE0 on the DUT (host) port for >10 ms. pico-usb's connection_check()
+// then reports a disconnect; releasing the lines lets it detect the DUT again
+// and the usbh stack re-enumerates it. Mirrors pio_usb_host_port_reset_* but
+// without setting root->suspended (which would suppress the disconnect check).
+static void dut_bus_reset() {
+  gpio_set_outover(HOST_PIN_DP,     GPIO_OVERRIDE_LOW);
+  gpio_set_outover(HOST_PIN_DP + 1, GPIO_OVERRIDE_LOW);
+  gpio_set_oeover (HOST_PIN_DP,     GPIO_OVERRIDE_HIGH);
+  gpio_set_oeover (HOST_PIN_DP + 1, GPIO_OVERRIDE_HIGH);
+  delay(20);
+  gpio_set_oeover (HOST_PIN_DP,     GPIO_OVERRIDE_NORMAL);
+  gpio_set_oeover (HOST_PIN_DP + 1, GPIO_OVERRIDE_NORMAL);
+  gpio_set_outover(HOST_PIN_DP,     GPIO_OVERRIDE_NORMAL);
+  gpio_set_outover(HOST_PIN_DP + 1, GPIO_OVERRIDE_NORMAL);
+}
+
 void process_serial_command(const char* cmd);
 void print_status();
 void print_last_device();
@@ -576,6 +597,10 @@ void setup() {
   if (boot_mode == BOOT_MODE_SNIFFER) {
     proxy_device_bringup();            // neutral MSC + boot HID (no ramdisk)
     g_u2sProbeEnabled = false;         // single MSC pipe reserved for the proxy
+    // Drop any bytes a host-side serial echo left in the RX FIFO while the
+    // console was re-enumerating, so they are not parsed as commands (bounded:
+    // never spin here if the FIFO state is inconsistent).
+    for (int i = 0; i < 256 && SerialTinyUSB.available(); i++) SerialTinyUSB.read();
     Wire.setClock(400000);             // faster full-screen redraws for the stats page
     // Last-resort rescue for hard hangs: fed every pass in sniff_loop_core0().
     watchdog_enable(8000, false);      // SNIFFER mode only; Cerberus never arms it
@@ -616,6 +641,13 @@ void setup1() {
     sniff_restarting = true;
     sniff_start(USBSpeed::FULL_SPEED);
     sniff_restarting = false;
+    // A DUT attached at power-on may have been enumerated before the capture
+    // engine existed. Once it is running, force a bus disconnect/reconnect so
+    // the host stack enumerates the DUT again, on camera.
+    if (sniffer_ok) {
+      dut_reenum_pending = true;
+      dut_reenum_at = millis() + 500;
+    }
   }
 }
 
@@ -638,12 +670,19 @@ void loop() {
     char c = SerialTinyUSB.read();
     if (c == '\n' || c == '\r') {
       if (serial_overflow) {
-        // Never run a truncated command: drop the whole line and warn.
-        SerialTinyUSB.printf("[!] Command too long (max %d chars), discarded\r\n",
-                             SERIAL_BUFFER_SIZE - 1);
+        // Never run a truncated command. In SNIFFER mode a full-size capture
+        // line is ~250 chars, so overflow there is normally the device's own
+        // output echoing back: drop it silently. Elsewhere warn (real input).
+        if (boot_mode != BOOT_MODE_SNIFFER) {
+          SerialTinyUSB.printf("[!] Command too long (max %d chars), discarded\r\n",
+                               SERIAL_BUFFER_SIZE - 1);
+        }
       } else if (serial_buffer_idx > 0) {
         serial_buffer[serial_buffer_idx] = '\0';
-        process_serial_command(serial_buffer);
+        // SNIFFER mode: never parse our own echoed console output as a command.
+        if (boot_mode != BOOT_MODE_SNIFFER || !sniffer_line_is_own_output(serial_buffer)) {
+          process_serial_command(serial_buffer);
+        }
       }
       serial_buffer_idx = 0;
       serial_overflow = false;
@@ -879,6 +918,12 @@ void loop1() {
   // the Core 0 command handler. The Cerberus probe/explorer service below does
   // not apply (no explorer in this mode; the MSC pipe is reserved for phase 5).
   if (boot_mode == BOOT_MODE_SNIFFER) {
+    // One-shot: force the DUT to re-enumerate now that the sniffer is running.
+    if (dut_reenum_pending && (int32_t)(millis() - dut_reenum_at) >= 0) {
+      dut_reenum_pending = false;
+      dut_bus_reset();
+    }
+
     uint8_t req = sniff_req;
     if (req != SNIFF_REQ_NONE) {
       // Flag the restart first, then wait until Core 0 has left taskCore0()
@@ -911,9 +956,9 @@ void loop1() {
     // I/O priority: while a DUT transaction is in flight, keep the host stack
     // and the proxy advancing back-to-back. The Pico-PIO-USB driver moves about
     // one bulk packet per USBHost.task() call, so a 16-sector window needs many
-    // passes; stepping sniffer.task() (1-2 ms under traffic) in between used to
-    // stretch it past Core 0's wait. The capture engine is serviced again as
-    // soon as the transfer completes (packet loss during I/O is expected).
+    // passes. The capture engine still gets one decode slice per pass (a few
+    // hundred microseconds): without it the 4-buffer DMA ring lapsed during
+    // every transfer and the CBW at its start was overwritten before decoding.
     for (;;) {
       msc_proxy_task();
       bool more = proxy_busy() ||
@@ -921,12 +966,16 @@ void loop1() {
       if (!more) break;
       if (sniff_req != SNIFF_REQ_NONE) break;  // let Core 0's request through
       USBHost.task();
+      // One DMA slot per pass costs microseconds and keeps the ring from
+      // lapping: skipping it here lost the CBW of every forwarded transfer.
+      sniffer.task();
     }
 
     // A request that has just landed must start on the next pass, without
     // paying another decode slice first. Only skip when it can actually be
     // serviced, so a stale request cannot starve the capture engine.
     if (proxy_msc_state == PROXY_ST_READY && (proxy_busy() || proxy_pending())) {
+      sniffer.task();
       return;
     }
 

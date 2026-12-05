@@ -229,6 +229,9 @@ static int32_t proxy_xfer(proxy_req_t* req) {
       proxy_timeouts++;
       return -1;
     }
+    // The DMA ring keeps rotating while we spin here; decode our half now or
+    // the start of the transfer (the CBW) is overwritten before it is read.
+    sniff_service_core0_decode();
     sleep_us(250);
   }
 }

@@ -14,9 +14,10 @@ Wireshark/tshark as USB 2.0. It reads either a saved text log or a live
 /dev/ttyACM* port.
 
 Format decisions (see also the summary printed on exit):
-  * DATA payloads longer than 32 bytes are truncated to 32 bytes plus "..."
-    on the wire; without the full payload the CRC16 cannot be reconstructed,
-    so those packets are dropped and counted as "truncated".
+  * DATA payloads are printed in full (up to 64 bytes, the Full-Speed maximum).
+    Older logs written by previous firmware truncated them to 32 bytes plus
+    "..."; without the full payload the CRC16 cannot be reconstructed, so any
+    such line is still dropped and counted as "truncated".
   * The firmware validates the CRC but never prints the received CRC bytes.
     Packets flagged [CRC_ERR] are therefore kept, with the *correct* CRC
     recomputed (the bad CRC value cannot be reproduced). They are counted
@@ -50,7 +51,7 @@ PID_BYTES = {
 
 TOKENS = {"OUT", "IN", "SOF", "SETUP"}
 DATA_PIDS = {"DATA0", "DATA1"}
-MAX_PRINTED_PAYLOAD = 32
+MAX_PRINTED_PAYLOAD = 64
 
 # "<indent>[%10lu] <label padded to 5 chars>..."
 LINE_RE = re.compile(r"^\s*\[\s*(\d+)\]\s+([A-Z][A-Z0-9]*)\s*(.*)$")

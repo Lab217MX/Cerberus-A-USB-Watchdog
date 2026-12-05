@@ -151,6 +151,16 @@ public:
 
     void onPacket(USBPacketCallback cb);
 
+    /**
+     * @brief Set the capture time/order attached to the packets of the next buffer.
+     *
+     * The owner computes these from the DMA path (buffer completion time and
+     * buffer index) right before feeding a buffer, so every emitted packet is
+     * stamped with when it was captured on the bus instead of when it happened
+     * to be decoded. A zero timestamp falls back to the hardware timer.
+     */
+    void setCaptureStamp(uint32_t ts, uint32_t seq) { _capture_ts = ts; _capture_seq = seq; }
+
     /* ── Runtime statistics (volatile for cross-core reads) ───── */
     volatile uint32_t packets_decoded;   ///< Packets successfully decoded
     volatile uint32_t sync_errors;       ///< Malformed SYNC patterns
@@ -181,6 +191,9 @@ private:
 
     USBPacket         _pkt;
     USBPacketCallback _packet_callback;
+
+    uint32_t          _capture_ts;    ///< DMA buffer completion time (0 = use timer)
+    uint32_t          _capture_seq;   ///< DMA buffer index for bus ordering
 
     void finalizePacket(uint8_t byte_count);
     void endOfBody(uint8_t raw, uint8_t byte_count, uint8_t acc);

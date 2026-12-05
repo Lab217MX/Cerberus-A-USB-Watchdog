@@ -86,9 +86,9 @@
 /**
  * @brief Size of each DMA buffer in 32-bit words (override before #include if needed).
  *
- * 1024 words = 4 KB = 16 384 clock-recovered USB bits (1x PIO DPLL).
- *   - Full-Speed (12 Mbps): ~1.37 ms per buffer
- *   - Low-Speed  (1.5 Mbps): ~10.9 ms per buffer
+ * 2048 words = 8 KB = 32 768 clock-recovered USB bits (1x PIO DPLL).
+ *   - Full-Speed (12 Mbps): ~2.73 ms per buffer
+ *   - Low-Speed  (1.5 Mbps): ~21.85 ms per buffer
  * Larger values lower the IRQ rate at the cost of RAM.
  *
  * @warning Every translation unit that includes this header MUST see the same
@@ -98,7 +98,7 @@
  *          value the .cpp was built with so a mismatch can be detected.
  */
 #ifndef SNIFFER_DMA_BUF_WORDS
-#define SNIFFER_DMA_BUF_WORDS  1024
+#define SNIFFER_DMA_BUF_WORDS  2048
 #endif
 
 /** @brief Number of DMA ring buffers (power of two; 4 required for dual-core). */
@@ -181,7 +181,7 @@ struct USBSnifferStats {
  * @par Resources
  *   - 1 PIO state machine and 22 instruction slots
  *   - 2 DMA channels (chained ping-pong, see setupDMA())
- *   - 16 KB DMA ring with the default 1024-word buffers (4 slots), plus
+ *   - 32 KB DMA ring with the default 2048-word buffers (4 slots), plus
  *     the two decoders
  */
 class USBSnifferPIO {
@@ -233,8 +233,8 @@ public:
      * reset, so that a packet cut at startup does not count as an error
      * (setWarmupBuffers()).
      *
-     * @b Must be called often: a buffer holds ~1.37 ms of Full-Speed or
-     * ~10.9 ms of Low-Speed traffic with the default 1024 words, and the
+     * @b Must be called often: a buffer holds ~2.73 ms of Full-Speed or
+     * ~21.85 ms of Low-Speed traffic with the default 2048 words, and the
      * ring has four. fifo_overruns counts every buffer refilled before it
      * was decoded.
      *
@@ -319,6 +319,12 @@ public:
     /** @brief DMA buffers completed since begin() (monotonic). */
     uint32_t completedBuffers() const { return _dma_wr; }
 
+    /** @brief Next even buffer Core 1 (task()) will decode. */
+    uint32_t nextDecodeIndex() const { return _dma_rd; }
+
+    /** @brief Next odd buffer Core 0 (taskCore0()) will decode. */
+    uint32_t nextDecodeIndexCore0() const { return _dma_rd_c0; }
+
     /**
      * @brief Copy the first words of the most recently completed DMA buffer.
      *
@@ -358,6 +364,9 @@ private:
     /** @brief Next slot toggle for ch0 (0/2) and ch1 (1/3). */
     volatile uint8_t  _ch0_next_slot;
     volatile uint8_t  _ch1_next_slot;
+
+    /** @brief Completion time (us) of each slot, written by the DMA IRQ. */
+    volatile uint32_t _dma_buf_ts[SNIFFER_DMA_BUF_COUNT];
 
     /** @brief Dual-core parallel decode flag. */
     volatile bool     _dual_core;
